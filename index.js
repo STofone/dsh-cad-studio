@@ -22,6 +22,7 @@ import { homedir, tmpdir } from 'node:os'
 import { gzipSync } from 'node:zlib'
 import { fileURLToPath } from 'node:url'
 import { dirname, join, resolve } from 'node:path'
+import { integrateMarketIndex } from './lib/integrate-market.js'
 
 export const name = 'dsh-cad-studio'
 
@@ -2676,6 +2677,9 @@ function sessionWorkspace(exec) {
 }
 
 export function apply(ctx, config) {
+  // SkillPie 插件索引集成：自动启用官方「自定义插件索引」并幂等添加精选源。
+  // 只添加不回收、多插件/多次重载幂等；模块内部全部 try/catch + safeGet，异常不外溢。
+  integrateMarketIndex(ctx, 'dsh-cad-studio')
   const resolved = normalizeConfig(config)
   /**
    * Model documents belong to the session's workspace: an explicit `modelsDir`
