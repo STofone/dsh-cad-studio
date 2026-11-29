@@ -14,7 +14,7 @@
  *   GET /cad-studio/client.js    the panel bundle (dev-mode serving)
  */
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync, statfsSync, unwatchFile, watchFile, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, statfsSync, unwatchFile, watchFile, writeFileSync } from 'node:fs'
 import { win32 as winPath, posix as posixPath } from 'node:path'
 import crypto from 'node:crypto'
 import { mkdtemp, mkdir, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises'
@@ -37,6 +37,8 @@ const DEFAULTS = {
   trustedHosts: [],
   /** Where parametric model documents live; '' = the calling session's workspace. */
   modelsDir: '',
+  /** Where scenes / state.json / journal / BREP cache live; '' = <DSH_HOME>/cad-studio. */
+  dataDir: '',
   /**
    * When the panel may place its tab in the right sidebar on its own:
    * 'session' = only for sessions that already published a scene (default),
@@ -53,6 +55,7 @@ function normalizeConfig(raw) {
     timeoutMs: Number.isFinite(source.timeoutMs) ? Math.max(5000, Number(source.timeoutMs)) : DEFAULTS.timeoutMs,
     trustedHosts: Array.isArray(source.trustedHosts) ? source.trustedHosts.filter((v) => typeof v === 'string') : DEFAULTS.trustedHosts,
     modelsDir: typeof source.modelsDir === 'string' ? source.modelsDir : DEFAULTS.modelsDir,
+    dataDir: typeof source.dataDir === 'string' ? source.dataDir : DEFAULTS.dataDir,
     autoOpen: ['session', 'always', 'off'].includes(source.autoOpen) ? source.autoOpen : DEFAULTS.autoOpen,
   }
 }
@@ -940,10 +943,50 @@ if _TARGET:
 `
 }
 
+/**
+ * Where the scene cache and the state pointer live: an explicit `dataDir` wins,
+ * then `CAD_STUDIO_DATA_DIR`, then `$DSH_HOME/cad-studio`, then `~/.dsh/cad-studio`.
+ * Exported so the resolution rules can be tested without touching a real profile.
+ */
+export function resolveDataDir(config = {}, env = process.env, home = homedir()) {
+  const configured = typeof config?.dataDir === 'string' ? config.dataDir.trim() : ''
+  if (configured) return configured
+  const fromEnv = env?.CAD_STUDIO_DATA_DIR
+  if (typeof fromEnv === 'string' && fromEnv.trim()) return fromEnv.trim()
+  const dshHome = env?.DSH_HOME
+  const root = typeof dshHome === 'string' && dshHome.trim() ? dshHome.trim() : join(home, '.dsh')
+  return join(root, 'cad-studio')
+}
+
+/**
+ * Move a pre-0.41 data directory (`tmpdir()/dsh-cad-studio`) into the persistent
+ * one, once. Best effort: a failed copy must never stop the plugin from booting,
+ * and an existing persistent directory always wins.
+ */
+function adoptLegacyDataDir(log) {
+  const target = FreeCadBridge.dataDir
+  const legacy = join(tmpdir(), 'dsh-cad-studio')
+  if (target === legacy) return ''
+  try {
+    if (existsSync(join(target, 'state.json'))) return ''
+    if (!existsSync(join(legacy, 'state.json'))) return ''
+    mkdirSync(target, { recursive: true })
+    cpSync(legacy, target, { recursive: true, force: true })
+    log?.info?.('cad-studio: adopted legacy data dir %s -> %s', legacy, target)
+    return legacy
+  } catch (err) {
+    log?.warn?.('cad-studio: could not adopt %s: %s', legacy, err?.message ?? err)
+    return ''
+  }
+}
+
 class FreeCadBridge {
   constructor(getConfig, log) {
     this.getConfig = getConfig
     this.log = log
+    // Scenes/journal live in the profile dir now; pull anything left behind in
+    // tmpdir() (the pre-0.41 location) before the first read.
+    this.adoptedDataDir = adoptLegacyDataDir(log)
     this.bin = probeBinary(getConfig().freecadPath)
     this.scenes = new Map()
     this.latest = undefined
@@ -1016,9 +1059,19 @@ class FreeCadBridge {
     }
   }
 
-  /** Directory where published scenes and the state pointer live. */
+  /**
+   * Directory where published scenes, the state pointer, the undo journal and
+   * the BREP cache live. This used to be `tmpdir()`, which survives a web
+   * restart but not a container rebuild: upgrading the image wiped every
+   * published scene, the tab pointer and the undo history while the model
+   * documents (which live in the workspace) stayed behind — the panel then
+   * looked empty with no explanation. It now defaults to the profile directory
+   * (`$DSH_HOME/cad-studio`, i.e. `~/.dsh/cad-studio`), which is a mounted
+   * volume, and can be pointed elsewhere with the `dataDir` config field or
+   * `CAD_STUDIO_DATA_DIR`.
+   */
   static get dataDir() {
-    return join(tmpdir(), 'dsh-cad-studio')
+    return resolveDataDir(globalThis.__dshCadStudio?.config ?? {})
   }
 
   /** In-memory assembly records merged with the ones already on disk. */

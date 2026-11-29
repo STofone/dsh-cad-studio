@@ -12,7 +12,7 @@ const ctx = {
   webServer: { register() { return () => {} } },
   get() { return undefined },
 }
-apply(ctx, {})
+apply(ctx, process.env.CAD_STUDIO_DATA_DIR ? { dataDir: process.env.CAD_STUDIO_DATA_DIR } : {})
 const call = (name, args) => tools.get(name).execute(args ?? {}, undefined)
 
 const out = await call('cad_studio_run', { code: 'import Part\nscene = Part.makeBox(10,10,10)', title: `worker ${label}` })

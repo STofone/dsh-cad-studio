@@ -14,7 +14,7 @@ const ctx = {
   on() { return () => {} },
 }
 const mod = await import('/workspace/cad-studio/index.js')
-await mod.apply(ctx, {})
+await mod.apply(ctx, process.env.CAD_STUDIO_DATA_DIR ? { dataDir: process.env.CAD_STUDIO_DATA_DIR } : {})
 const call = (name, args) => tools.get(name).execute(args ?? {}, {})
 const [mode, name] = process.argv.slice(2)
 if (mode === 'seed') {

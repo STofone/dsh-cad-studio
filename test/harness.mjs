@@ -8,7 +8,7 @@
 import { readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { apply, __binSearch } from '../index.js'
 
 const tools = new Map()
@@ -22,13 +22,17 @@ const ctx = {
   get() { return undefined },
 }
 
-apply(ctx, {})
-
-let pass = 0
-const fail = []
 // Fixtures follow the platform: /tmp does not exist on Windows and a hardcoded
 // POSIX path made every file-based case fail there.
 const TMPROOT = tmpdir().replace(/\\/g, '/')
+// The plugin defaults its scene/journal directory to ~/.dsh/cad-studio; the
+// harness must not touch a developer's real profile, so point it at TMPDIR.
+const DATA_DIR = join(TMPROOT, 'data')
+
+apply(ctx, { dataDir: DATA_DIR })
+
+let pass = 0
+const fail = []
 
 const ok = (name, cond, detail = '') => {
   if (cond) { pass++; console.log(`PASS  ${name}${detail ? '  ' + detail : ''}`) }
@@ -151,7 +155,7 @@ const loadSceneGeom = async (id) => {
   const res = await hit(`/cad-studio/scene/${encodeURIComponent(id)}`)
   const scene = JSON.parse(res.body)
   if (!scene.bin) return scene
-  const dir = join(process.env.TMPDIR || tmpdir(), 'dsh-cad-studio', 'scenes')
+  const dir = join(DATA_DIR, 'scenes')
   const dcs = await readFile(join(dir, scene.bin.file))
   const dv = new DataView(dcs.buffer, dcs.byteOffset, dcs.byteLength)
   const headerLen = dv.getUint32(4, true)
@@ -188,7 +192,7 @@ ok('scene has parts+instances', Array.isArray(scJson.parts) && scJson.parts.leng
 // panel does, so the mesh assertions below still test real numbers.
 ok('scene json carries no geometry', !scJson.parts[0].verts && !scJson.parts[0].tris, JSON.stringify(Object.keys(scJson.parts[0])))
 ok('scene has bin table', Boolean(scJson.bin && scJson.bin.file === 'scene-3.dcs'), JSON.stringify(scJson.bin?.file))
-const dcsPath = join(process.env.TMPDIR || tmpdir(), 'dsh-cad-studio', 'scenes', scJson.bin.file)
+const dcsPath = join(DATA_DIR, 'scenes', scJson.bin.file)
 const dcs = await readFile(dcsPath)
 const dview = new DataView(dcs.buffer, dcs.byteOffset, dcs.byteLength)
 const headerLen = dview.getUint32(4, true)
@@ -258,11 +262,11 @@ const notFile = await post('/cad-studio/open', { path: '/tmp' })
 ok('POST /open directory 400', notFile.status === 400, String(notFile.status))
 
 // ---- 7. persistence -----------------------------------------------------
-const stateFile = join(tmpdir(), 'dsh-cad-studio', 'state.json')
+const stateFile = join(DATA_DIR, 'state.json')
 const persisted = JSON.parse(await readFile(stateFile, 'utf8'))
 const liveLatest = JSON.parse((await hit('/cad-studio/state')).body).latest
 ok('state.json persisted', persisted.latest?.id === liveLatest?.id, `${persisted.latest?.id} vs ${liveLatest?.id}`)
-const sceneFile = join(tmpdir(), 'dsh-cad-studio', 'scenes', 'scene-3.json')
+const sceneFile = join(DATA_DIR, 'scenes', 'scene-3.json')
 const onDisk = JSON.parse(await readFile(sceneFile, 'utf8'))
 ok('scene file persisted', Array.isArray(onDisk.parts) && onDisk.parts.length === 1)
 
@@ -693,7 +697,7 @@ endsolid t
   // An explicit modelsDir in the row config still wins over the session.
   const tools2 = new Map()
   const ctx2 = { logger: ctx.logger, effect: (fn) => fn(), get: () => undefined, tools: { register: (d) => { tools2.set(d.name, d); return () => {} } }, webServer: { register: () => () => {} } }
-  apply(ctx2, { modelsDir: `${TMPROOT}/cad-studio-explicit` })
+  apply(ctx2, { modelsDir: `${TMPROOT}/cad-studio-explicit`, dataDir: DATA_DIR })
   const explicit = await tools2.get('cad_studio_doc').execute({ action: 'list' }, sessionExec)
   ok('explicit modelsDir beats the session workspace', explicit.dir === `${TMPROOT}/cad-studio-explicit`, String(explicit.dir))
 }
@@ -1334,7 +1338,7 @@ endsolid t
   const rowsOf = (out) => out.items || out.rows || []
   const beforeCount = rowsOf(before).length
   const beforeNewest = rowsOf(before)[0]?.id ?? ''
-  const raw = execFileSync(process.execPath, [worker, 'merge'], { encoding: 'utf8', env: { ...process.env } })
+  const raw = execFileSync(process.execPath, [worker, 'merge'], { encoding: 'utf8', env: { ...process.env, CAD_STUDIO_DATA_DIR: DATA_DIR } })
   const published = JSON.parse(raw.trim().split('\n').pop() || '{}')
   // The union happens when this process persists: a publish must carry the
   // worker's row along instead of overwriting the file with memory's view.
@@ -1355,11 +1359,11 @@ endsolid t
   const stamp = Date.now().toString(36)
   const name = `jr_${stamp}`
   const runWorker = (mode) => {
-    const raw = execFileSync(process.execPath, [worker, mode, name], { encoding: 'utf8', env: { ...process.env } })
+    const raw = execFileSync(process.execPath, [worker, mode, name], { encoding: 'utf8', env: { ...process.env, CAD_STUDIO_DATA_DIR: DATA_DIR } })
     const line = raw.trim().split('\n').pop() || '{}'
     return JSON.parse(line)
   }
-  const pluginDataDir = join(tmpdir(), 'dsh-cad-studio')
+  const pluginDataDir = DATA_DIR
   const seeded = runWorker('seed')
   ok('journal: a document create writes a replayable journal entry', seeded.ok === true, `seed=${JSON.stringify(seeded)}`)
   let entries = []
@@ -2090,6 +2094,37 @@ endsolid t
   const copy = await call('cad_studio_assembly', { assembly: 'new', parts, instances: raw, title: 'issue3_副本' })
   const rows2 = JSON.parse((await hit('/cad-studio/assembly')).body).assemblies
   ok('issue#3: assembly:"new" stores the title, not the word new', copy.ok === true && rows2.find((a) => a.id === copy.assembly)?.title === 'issue3_副本', JSON.stringify({ id: copy.assembly, title: rows2.find((a) => a.id === copy.assembly)?.title }))
+}
+
+// ---- 8h. data directory: persistent by default, migrates the tmp one ----
+{
+  const { resolveDataDir } = await import('/workspace/cad-studio/index.js')
+  ok('dataDir: explicit config wins', resolveDataDir({ dataDir: '/x/data' }) === '/x/data', resolveDataDir({ dataDir: '/x/data' }))
+  ok('dataDir: env override', resolveDataDir({}, { CAD_STUDIO_DATA_DIR: '/y/data' }) === '/y/data', resolveDataDir({}, { CAD_STUDIO_DATA_DIR: '/y/data' }))
+  ok('dataDir: $DSH_HOME/cad-studio', resolveDataDir({}, { DSH_HOME: '/h' }) === '/h/cad-studio', resolveDataDir({}, { DSH_HOME: '/h' }))
+  ok('dataDir: falls back to ~/.dsh/cad-studio', resolveDataDir({}, {}, '/home/u') === '/home/u/.dsh/cad-studio', resolveDataDir({}, {}, '/home/u'))
+  const noTmp = !resolveDataDir({}, {}, '/home/u').startsWith(tmpdir())
+  ok('dataDir: default is not under tmpdir()', noTmp, resolveDataDir({}, {}, '/home/u'))
+
+  // A boot with an empty persistent dir must adopt what the pre-0.41 location holds.
+  const { execFileSync } = await import('node:child_process')
+  const worker = '/workspace/cad-studio/test/datadir-worker.mjs'
+  const legacyTmp = join(TMPROOT, 'legacy-tmp')
+  const legacyDir = join(legacyTmp, 'dsh-cad-studio')
+  const adoptTo = join(TMPROOT, 'adopt-target')
+  mkdirSync(join(legacyDir, 'cache'), { recursive: true })
+  writeFileSync(join(legacyDir, 'state.json'), JSON.stringify({ version: 1, history: [], latest: null }))
+  writeFileSync(join(legacyDir, 'cache', 'marker.txt'), 'legacy')
+  const runWorker = (env) => JSON.parse(execFileSync(process.execPath, [worker], { encoding: 'utf8', env: { ...process.env, ...env } }).trim().split('\n').pop() || '{}')
+  const adopted = runWorker({ TMPDIR: legacyTmp, CAD_STUDIO_DATA_DIR: adoptTo })
+  ok('dataDir: legacy tmp dir adopted on boot', existsSync(join(adoptTo, 'cache', 'marker.txt')), JSON.stringify(adopted))
+  ok('dataDir: adopted dir becomes the live one', adopted.dataDir === adoptTo, adopted.dataDir)
+
+  // An existing persistent dir always wins: no adoption, no overwrite.
+  writeFileSync(join(adoptTo, 'state.json'), JSON.stringify({ version: 1, history: [], latest: null, kept: true }))
+  rmSync(join(adoptTo, 'cache'), { recursive: true, force: true })
+  runWorker({ TMPDIR: legacyTmp, CAD_STUDIO_DATA_DIR: adoptTo })
+  ok('dataDir: existing persistent dir is not overwritten', !existsSync(join(adoptTo, 'cache', 'marker.txt')), 'adoptTo=' + adoptTo)
 }
 
 // ---- 9. teardown --------------------------------------------------------
