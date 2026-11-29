@@ -2096,6 +2096,27 @@ endsolid t
   ok('issue#3: assembly:"new" stores the title, not the word new', copy.ok === true && rows2.find((a) => a.id === copy.assembly)?.title === 'issue3_副本', JSON.stringify({ id: copy.assembly, title: rows2.find((a) => a.id === copy.assembly)?.title }))
 }
 
+// ---- 8g2. deleting a scene also drops its payload, and stale rows stay dead ----
+{
+  const one = await call('cad_studio_run', { code: 'scene = Part.makeBox(20, 20, 20)' })
+  const json = join(DATA_DIR, 'scenes', `${one.sceneId}.json`)
+  const dcs = join(DATA_DIR, 'scenes', `${one.sceneId}.dcs`)
+  ok('scene delete: payload written', existsSync(json) && existsSync(dcs), `${one.sceneId}`)
+  await call('cad_studio_scene', { action: 'delete', id: one.sceneId })
+  ok('scene delete: json gone', !existsSync(json), json)
+  ok('scene delete: .dcs gone too', !existsSync(dcs), dcs)
+
+  // A row an *earlier* process wrote, whose payload then vanished (a delete from
+  // another process, or a wiped data dir), must not be merged back forever.
+  const statePath = join(DATA_DIR, 'state.json')
+  const seeded = JSON.parse(readFileSync(statePath, 'utf8'))
+  seeded.history = [{ id: 'scene-999', title: 'phantom', at: new Date().toISOString(), instances: 0, parts: 0 }, ...(seeded.history || [])]
+  writeFileSync(statePath, JSON.stringify(seeded, null, 2))
+  await call('cad_studio_run', { code: 'scene = Part.makeBox(40, 40, 40)' })
+  const after = JSON.parse(readFileSync(statePath, 'utf8')).history.map((r) => r.id)
+  ok('scene delete: payloadless foreign row is not resurrected', !after.includes('scene-999'), after.slice(0, 3).join(','))
+}
+
 // ---- 8h. data directory: persistent by default, migrates the tmp one ----
 {
   const { resolveDataDir } = await import('/workspace/cad-studio/index.js')

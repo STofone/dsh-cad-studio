@@ -1112,8 +1112,17 @@ class FreeCadBridge {
     // published in this life. Writing just those rows undid everything an
     // earlier process (or the panel) had registered. Rows this process really
     // deleted are tracked separately -- that is the only thing to drop.
-    const merged = new Map(prevHistory.map((h) => [h.id, h]))
-    for (const row of this.history) merged.set(row.id, row)
+    // Rows coming from disk are only real while their payload is on disk: a
+    // scene deleted by another process (or a data dir wiped under us) leaves a
+    // row behind, and carrying it forward forever showed phantom scenes.
+    const merged = new Map(prevHistory.filter((h) => h.id && existsSync(join(dir, 'scenes', `${h.id}.json`))).map((h) => [h.id, h]))
+    for (const row of this.history) {
+      // A row this process did not publish is only real while its payload is on
+      // disk: after a delete from another process (or a wiped data dir) the
+      // in-memory row is stale, and merging it back created phantom scenes.
+      if (!this.touched.has(row.id) && !existsSync(join(dir, 'scenes', `${row.id}.json`))) continue
+      merged.set(row.id, row)
+    }
     for (const id of this.droppedScenes) merged.delete(id)
     this.history = [...merged.values()]
       .sort((a, b) => String(b.at ?? '').localeCompare(String(a.at ?? '')))
@@ -1405,6 +1414,9 @@ class FreeCadBridge {
     this.scenes.delete(key)
     for (const [asmId, rec] of [...this.assemblies]) if (rec.sceneId === key) this.assemblies.delete(asmId)
     try { await rm(join(FreeCadBridge.dataDir, 'scenes', `${key}.json`), { force: true }) } catch {}
+    // The geometry lives in a sibling `.dcs`; leaving it behind littered the
+    // data dir with payloads nothing points at (and made "0 scenes" look wrong).
+    try { await rm(join(FreeCadBridge.dataDir, 'scenes', `${key}.dcs`), { force: true }) } catch {}
     // Re-point the "latest" pointer whenever it went stale: the deleted row may
     // be it, and after a fresh process it may be null while the rows still say
     // otherwise — either way the panel's live tab must not end up pointing at
