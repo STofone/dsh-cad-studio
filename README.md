@@ -4,6 +4,7 @@ DeepSeek Harness 的 CAD 插件：**把 FreeCAD 桥接成给 AI 用的工具**�
 
 ![CAD 工作室面板](https://raw.githubusercontent.com/STofone/dsh-cad-studio/main/docs/preview.png)
 
+- **颜色：原色 / 朴素 / 鲜艳**：`原色` 用模型文件自带的颜色（STEP 里带的材质色），`朴素`/`鲜艳` 用调色板**覆盖**文件颜色；单独给某个零件挑的颜色永远优先。装配体（鱼缸总体这类）每个零件都带文件颜色，所以这两个模式切换时一定看得见变化。
 - Host 侧（`index.js`）：19 个工具 + `/cad-studio/*` HTTP 路由 + `freecadcmd` 子进程桥
 - 客户端侧（`client.js`）：右栏页签「CAD 工作室」，three.js 视口 + 图标条浮层（零件 / 特征 / 选中项 / 运动 / 视图 / 模型 / 信息）
 - 数据：`<modelsDir>/<名字>.json` 存模型工程（脚本或声明式特征 + 参数 + 20 条历史）；场景网格落 `$TMPDIR/dsh-cad-studio/{state.json,scenes/*.json}`

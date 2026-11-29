@@ -393,8 +393,17 @@ window.__ModuleLoader__.load({
       return rgb
     }
 
+    /** 'auto' = the CAD file's own colour when it has one; 'muted' / 'vivid'
+     *  are an explicit request, so they win over the file (otherwise the
+     *  toggle looks dead on every STEP-sourced assembly, which all ship
+     *  colours — that was the 1.0.3-era bug report "鲜艳/朴素 没变化"). */
+    function paletteForced(palette) {
+      return palette === 'muted' || palette === 'vivid'
+    }
+
     function paletteHex(part, palette, index, theme, override) {
       if (override) return override
+      if (paletteForced(palette)) return colorForPart(part, palette, theme, index)
       const src = sourceColor(part, theme)
       if (src) {
         return '#' + src.map((c) => Math.round(c * 255).toString(16).padStart(2, '0')).join('')
@@ -686,11 +695,17 @@ window.__ModuleLoader__.load({
         // whole part, which wins over the model's own colour and the palette.
         const override = (overrides.inst && overrides.inst[inst.name]) || (overrides.part && overrides.part[part.id])
         const src = sourceColor(part, theme)
+        const slot = partIndex.get(part.id)
+        // override (picked by hand) > chosen palette > the file's own colour >
+        // the muted ramp. A chosen palette beats the file so the toggle is
+        // visibly doing something on STEP assemblies; 'auto' keeps the file.
         const color = override
           ? new THREE.Color(override)
-          : src
-            ? new THREE.Color(src[0], src[1], src[2])
-            : new THREE.Color(colorForPart(part, palette, theme, partIndex.get(part.id)))
+          : paletteForced(palette)
+            ? new THREE.Color(colorForPart(part, palette, theme, slot))
+            : src
+              ? new THREE.Color(src[0], src[1], src[2])
+              : new THREE.Color(colorForPart(part, 'muted', theme, slot))
         // Unlit mode: flat fill, no shading gradient, which is what "关掉光影"
         // means for a CAD viewer that wants to read edges, not materials.
         const material = lighting
@@ -1290,9 +1305,13 @@ const FILE_EXTS = ['step', 'stp', 'iges', 'igs', 'brep', 'stl']
           h('button', {
             key: 'pal',
             type: 'button',
-            style: styles.toggleChip(display.palette === 'vivid'),
-            onClick: () => setDisplay((d) => ({ ...d, palette: d.palette === 'vivid' ? 'muted' : 'vivid' })),
-          }, display.palette === 'vivid' ? '鲜艳' : '朴素'),
+            title: '零件颜色：原色 = 用模型文件里的颜色；朴素 / 鲜艳 = 用调色板覆盖',
+            style: styles.toggleChip(display.palette !== 'auto'),
+            onClick: () => setDisplay((d) => {
+              const next = d.palette === 'auto' ? 'muted' : d.palette === 'muted' ? 'vivid' : 'auto'
+              return { ...d, palette: next }
+            }),
+          }, display.palette === 'auto' ? '原色' : display.palette === 'muted' ? '朴素' : '鲜艳'),
         ]),
       ])
     }
@@ -1303,7 +1322,7 @@ const FILE_EXTS = ['step', 'stp', 'iges', 'igs', 'brep', 'stl']
       const [payload, setPayload] = useState(null)
       const [error, setError] = useState('')
       const [visibility, setVisibility] = useState({})
-      const [display, setDisplay] = useState({ grid: true, edges: true, lighting: true, palette: 'muted' })
+      const [display, setDisplay] = useState({ grid: true, edges: true, lighting: true, palette: 'auto' })
       const [treeOpen, setTreeOpen] = useState(false)
       const menuRef = useRef(null)
       const [menuOpen, setMenuOpen] = useState(false)
@@ -1756,7 +1775,7 @@ const FILE_EXTS = ['step', 'stp', 'iges', 'igs', 'brep', 'stl']
       }, [payload])
 
       const toggle = (name) => setVisibility((prev) => ({ ...prev, [name]: !(prev[name] !== false) }))
-      const [display, setDisplay] = useState({ grid: true, edges: true, lighting: true, palette: 'muted' })
+      const [display, setDisplay] = useState({ grid: true, edges: true, lighting: true, palette: 'auto' })
       // One floating panel at a time, opened from the rail: 'parts' | 'view' |
       // 'models' | 'info' | '' (closed). Same icon again closes it.
       const [panel, setPanel] = useState('')

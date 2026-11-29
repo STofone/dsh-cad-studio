@@ -2166,6 +2166,34 @@ endsolid t
   ok('dataDir: existing persistent dir is not overwritten', !existsSync(join(adoptTo, 'cache', 'marker.txt')), 'adoptTo=' + adoptTo)
 }
 
+// 8i. client palette precedence: a STEP part carries its own colour, so the old
+// "palette only fills parts without colour" rule made 鲜艳/朴素 look dead on
+// every assembly (user report on 鱼缸总体). A chosen palette must beat the file
+// colour; 'auto' keeps the file's colour.
+{
+  const csrc = readFileSync(join(HERE, '..', 'client.js'), 'utf8')
+  const grab = (name) => {
+    const i = csrc.indexOf('function ' + name + '(')
+    if (i < 0) throw new Error('client.js: missing ' + name)
+    let depth = 0
+    for (let k = csrc.indexOf('{', i); k < csrc.length; k++) {
+      if (csrc[k] === '{') depth++
+      else if (csrc[k] === '}' && --depth === 0) return csrc.slice(i, k + 1)
+    }
+    throw new Error('client.js: unbalanced ' + name)
+  }
+  const code = ['paletteForced', 'colorForPart', 'sourceColor', 'paletteHex'].map(grab).join('\n')
+  const tables = { muted: { light: ['#ae5254', '#3f844e'], dark: ['#bd6868', '#589563'] }, vivid: { light: ['#0577b9', '#966704'], dark: ['#0b90de', '#b57d06'] } }
+  const pal = new Function('PALETTES', code + '\nreturn { paletteHex, paletteForced }')(tables)
+  const chrome = { id: 'p1', color: [0.82, 0.72, 0.68] }   // 背滤鱼缸, from scene-35
+  ok('palette: auto keeps the file colour', pal.paletteHex(chrome, 'auto', 0, 'light', null) === '#d1b8ad', pal.paletteHex(chrome, 'auto', 0, 'light', null))
+  ok('palette: 朴素 beats a coloured part', pal.paletteHex(chrome, 'muted', 0, 'light', null) === '#ae5254', pal.paletteHex(chrome, 'muted', 0, 'light', null))
+  ok('palette: 鲜艳 beats a coloured part', pal.paletteHex(chrome, 'vivid', 0, 'light', null) === '#0577b9', pal.paletteHex(chrome, 'vivid', 0, 'light', null))
+  ok('palette: a hand-picked colour still wins', pal.paletteHex(chrome, 'vivid', 0, 'light', '#123456') === '#123456')
+  const plain = { id: 'p2' }
+  ok('palette: colourless parts still get the ramp', pal.paletteHex(plain, 'auto', 1, 'light', null) === '#3f844e', pal.paletteHex(plain, 'auto', 1, 'light', null))
+}
+
 // ---- 9. teardown --------------------------------------------------------
 for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [dispose warn]', e.message) } }
 ok('all tools unregistered on dispose', tools.size === 0, [...tools.keys()].join(','))
