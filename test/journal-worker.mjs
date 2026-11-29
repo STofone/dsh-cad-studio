@@ -4,6 +4,9 @@
  *   seed <name>  create a feature document (writes journal.json)
  *   undo <name>  undo the newest journal entry (should remove the document)
  */
+import { dirname, join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
 const tools = new Map()
 const ctx = {
   effect(fn) { fn(); return () => {} },
@@ -13,7 +16,8 @@ const ctx = {
   webServer: { register() { return () => {} } },
   on() { return () => {} },
 }
-const mod = await import('/workspace/cad-studio/index.js')
+const HERE = dirname(fileURLToPath(import.meta.url))
+const mod = await import(pathToFileURL(join(dirname(HERE), 'index.js')).href)
 await mod.apply(ctx, process.env.CAD_STUDIO_DATA_DIR ? { dataDir: process.env.CAD_STUDIO_DATA_DIR } : {})
 const call = (name, args) => tools.get(name).execute(args ?? {}, {})
 const [mode, name] = process.argv.slice(2)

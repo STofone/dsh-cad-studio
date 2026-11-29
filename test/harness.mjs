@@ -7,7 +7,9 @@
  */
 import { readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { homedir } from 'node:os'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { apply, __binSearch } from '../index.js'
 
@@ -25,6 +27,11 @@ const ctx = {
 // Fixtures follow the platform: /tmp does not exist on Windows and a hardcoded
 // POSIX path made every file-based case fail there.
 const TMPROOT = tmpdir().replace(/\\/g, '/')
+// The plugin's own files must be located relative to this file: a hardcoded
+// /workspace/... made the worker-spawning cases fail on Windows.
+const HERE = dirname(fileURLToPath(import.meta.url))
+const PLUGIN_DIR = dirname(HERE)
+const GLOBAL_MODELS = process.platform === 'win32' ? join(homedir(), 'cad-models') : '/workspace/cad-models'
 // The plugin defaults its scene/journal directory to ~/.dsh/cad-studio; the
 // harness must not touch a developer's real profile, so point it at TMPDIR.
 const DATA_DIR = join(TMPROOT, 'data')
@@ -33,6 +40,10 @@ apply(ctx, { dataDir: DATA_DIR })
 
 let pass = 0
 const fail = []
+// Windows joins with backslashes and compares case-insensitively; POSIX does
+// neither. Every workspace-path assertion goes through this.
+const norm = (p) => (process.platform === 'win32' ? String(p).replace(/\\/g, '/').toLowerCase() : String(p))
+const samePath = (a, b) => norm(a) === norm(b)
 
 const ok = (name, cond, detail = '') => {
   if (cond) { pass++; console.log(`PASS  ${name}${detail ? '  ' + detail : ''}`) }
@@ -180,7 +191,7 @@ const loadSceneGeom = async (id) => {
 const st = await hit('/cad-studio/state')
 const stJson = JSON.parse(st.body)
 ok('route /state 200', st.status === 200 && st.body.length > 2, String(st.status))
-ok('route /state runtime live', stJson.runtime.available === true && /freecadcmd$/.test(stJson.runtime.binary), JSON.stringify(stJson.runtime))
+ok('route /state runtime live', stJson.runtime.available === true && /freecadcmd(\.exe)?$/i.test(stJson.runtime.binary), JSON.stringify(stJson.runtime))
 ok('route /state latest tracked', stJson.latest && stJson.latest.id === 'scene-3', JSON.stringify(stJson.latest))
 
 const sc = await hit('/cad-studio/scene/scene-3')
@@ -687,25 +698,25 @@ endsolid t
   const sessionExec = { agent: { session: { header: { cwd: ws } } } }
   const script = 'import Part\nscene = Part.makeBox(10, 10, 10)'
   const inWs = await call('cad_studio_doc', { action: 'create', name: 'ws_模型', script }, sessionExec)
-  ok('doc create lands in the session workspace', inWs.ok === true && inWs.dir === `${ws}/cad-models`, String(inWs.dir))
-  ok('doc file exists under the workspace', existsSync(`${ws}/cad-models/ws_模型.json`), `${ws}/cad-models/ws_模型.json`)
+  ok('doc create lands in the session workspace', inWs.ok === true && samePath(inWs.dir, join(ws, 'cad-models')), String(inWs.dir))
+  ok('doc file exists under the workspace', existsSync(join(ws, 'cad-models', 'ws_模型.json')), join(ws, 'cad-models', 'ws_模型.json'))
   const listedInWs = await call('cad_studio_doc', { action: 'list' }, sessionExec)
-  ok('doc list reads the workspace dir', listedInWs.dir === `${ws}/cad-models` && listedInWs.items.some((m) => m.name === 'ws_模型'), String(listedInWs.models))
+  ok('doc list reads the workspace dir', samePath(listedInWs.dir, join(ws, 'cad-models')) && listedInWs.items.some((m) => m.name === 'ws_模型'), JSON.stringify({ dir: listedInWs.dir, items: (listedInWs.items || []).map((m) => m.name) }))
   const withoutExec = await call('cad_studio_doc', { action: 'list' })
-  ok('doc falls back to the global dir without a session', withoutExec.dir === '/workspace/cad-models', String(withoutExec.dir))
+  ok('doc falls back to the global dir without a session', samePath(withoutExec.dir, GLOBAL_MODELS), String(withoutExec.dir))
 
   // An explicit modelsDir in the row config still wins over the session.
   const tools2 = new Map()
   const ctx2 = { logger: ctx.logger, effect: (fn) => fn(), get: () => undefined, tools: { register: (d) => { tools2.set(d.name, d); return () => {} } }, webServer: { register: () => () => {} } }
   apply(ctx2, { modelsDir: `${TMPROOT}/cad-studio-explicit`, dataDir: DATA_DIR })
   const explicit = await tools2.get('cad_studio_doc').execute({ action: 'list' }, sessionExec)
-  ok('explicit modelsDir beats the session workspace', explicit.dir === `${TMPROOT}/cad-studio-explicit`, String(explicit.dir))
+  ok('explicit modelsDir beats the session workspace', samePath(explicit.dir, join(TMPROOT, 'cad-studio-explicit')), String(explicit.dir))
 }
 
 // ---- 7l. setup: report the binary, and install is a no-op when present --
 {
   const check = await call('cad_studio_setup', {})
-  ok('setup reports an available binary', check.available === true && /freecadcmd$/.test(check.binary), JSON.stringify(check))
+  ok('setup reports an available binary', check.available === true && /freecadcmd(\.exe)?$/i.test(check.binary), JSON.stringify(check))
   ok('setup reports a version string', /^\d+\.\d+/.test(check.version), check.version)
   ok('setup knows the package manager', typeof check.packageManager === 'string', check.packageManager)
   const again = await call('cad_studio_setup', { action: 'install' })
@@ -1333,7 +1344,7 @@ endsolid t
 // ---- 7aa. a second process must not wipe the rows it never loaded --------
 {
   const { execFileSync } = await import('node:child_process')
-  const worker = '/workspace/cad-studio/test/scene-worker.mjs'
+  const worker = join(HERE, 'scene-worker.mjs')
   const before = await call('cad_studio_scene', { action: 'list' })
   const rowsOf = (out) => out.items || out.rows || []
   const beforeCount = rowsOf(before).length
@@ -1355,7 +1366,7 @@ endsolid t
 // ---- 7ab. the journal survives a restart ---------------------------------
 {
   const { execFileSync } = await import('node:child_process')
-  const worker = '/workspace/cad-studio/test/journal-worker.mjs'
+  const worker = join(HERE, 'journal-worker.mjs')
   const stamp = Date.now().toString(36)
   const name = `jr_${stamp}`
   const runWorker = (mode) => {
@@ -1375,7 +1386,7 @@ endsolid t
   // A second process has no in-memory stack: only the file can make undo work.
   const undone = runWorker('undo')
   ok('journal: undo still works in a fresh process (restored from disk)', undone.ok === true && String(undone.undone || '').includes(name), `undo=${JSON.stringify(undone)}`)
-  ok('journal: undoing the restored create removed the model file', !existsSync(`/workspace/cad-models/${name}.json`), 'dir=/workspace/cad-models')
+  ok('journal: undoing the restored create removed the model file', !existsSync(join(GLOBAL_MODELS, `${name}.json`)), 'dir=/workspace/cad-models')
 }
 
 // ---- 7k. mates: 装配约束求解 -------------------------------------------
@@ -1767,7 +1778,7 @@ endsolid t
     imported.ok === true && near(imported.volume, 6000, 1), JSON.stringify({ ok: imported.ok, v: imported.volume }))
   const impShown = await call('cad_studio_doc', { action: 'show', name: 'harness_导入件' })
   ok('doc: the import keeps its source path in params',
-    impShown.ok === true && impShown.params && impShown.params.source === `${TMPROOT}/harness_import.step`,
+    impShown.ok === true && impShown.params && samePath(impShown.params.source, join(TMPROOT, 'harness_import.step')),
     JSON.stringify(impShown.params))
   const missingFrom = await call('cad_studio_doc', { action: 'create', name: 'harness_缺文件', from: `${TMPROOT}/definitely-not-here.step` })
   ok('doc: a missing import source is refused', missingFrom.ok === false && /找不到要导入的文件/.test(String(missingFrom.error)),
@@ -1979,7 +1990,12 @@ endsolid t
   const posixPathDirs = __binSearch.pathDirs('linux', { PATH: '/usr/bin:/opt/bin' })
   ok('linux: PATH splits on colon', posixPathDirs.length === 2 && posixPathDirs[1] === '/opt/bin', JSON.stringify(posixPathDirs))
   // No such binary on this box — the point is that it answers instead of throwing.
-  ok('win: probing a missing install returns undefined', __binSearch.probeBinary(undefined, 'win32', fake) === undefined, 'threw or found something')
+  // No FreeCAD under these fake roots, on either platform: the probe must answer
+  // undefined instead of throwing (the previous form still saw the real PATH).
+  const nowhere = { PATH: 'C:\\nope', ProgramFiles: 'C:\\nope', 'ProgramFiles(x86)': 'C:\\nope', ProgramW6432: 'C:\\nope', LOCALAPPDATA: 'C:\\nope' }
+  const missing = __binSearch.probeBinary('C:\\nope\\bin\\freecadcmd.exe', 'win32', nowhere)
+  ok('win: probing a missing install returns undefined', missing === undefined, String(missing))
+  ok('linux: probing a missing install returns undefined', __binSearch.probeBinary('/nope/bin/freecadcmd', 'linux', { PATH: '/nope' }) === undefined, 'found something')
   ok('win: commandExists does not throw on a bare PATH', __binSearch.commandExists('winget', 'win32', { PATH: 'C:\\nothing' }) === false, 'not false')
   const winget = __binSearch.PACKAGERS.find((p) => p.id === 'winget')
   ok('win: winget is a windows-only packager', winget?.platform === 'win32' && winget.args.includes('FreeCAD.FreeCAD'), JSON.stringify(winget?.args))
@@ -2119,17 +2135,17 @@ endsolid t
 
 // ---- 8h. data directory: persistent by default, migrates the tmp one ----
 {
-  const { resolveDataDir } = await import('/workspace/cad-studio/index.js')
+  const { resolveDataDir } = await import(pathToFileURL(join(PLUGIN_DIR, 'index.js')).href)
   ok('dataDir: explicit config wins', resolveDataDir({ dataDir: '/x/data' }) === '/x/data', resolveDataDir({ dataDir: '/x/data' }))
   ok('dataDir: env override', resolveDataDir({}, { CAD_STUDIO_DATA_DIR: '/y/data' }) === '/y/data', resolveDataDir({}, { CAD_STUDIO_DATA_DIR: '/y/data' }))
-  ok('dataDir: $DSH_HOME/cad-studio', resolveDataDir({}, { DSH_HOME: '/h' }) === '/h/cad-studio', resolveDataDir({}, { DSH_HOME: '/h' }))
-  ok('dataDir: falls back to ~/.dsh/cad-studio', resolveDataDir({}, {}, '/home/u') === '/home/u/.dsh/cad-studio', resolveDataDir({}, {}, '/home/u'))
+  ok('dataDir: $DSH_HOME/cad-studio', resolveDataDir({}, { DSH_HOME: '/h' }) === join('/h', 'cad-studio'), resolveDataDir({}, { DSH_HOME: '/h' }))
+  ok('dataDir: falls back to ~/.dsh/cad-studio', resolveDataDir({}, {}, '/home/u') === join('/home/u', '.dsh', 'cad-studio'), resolveDataDir({}, {}, '/home/u'))
   const noTmp = !resolveDataDir({}, {}, '/home/u').startsWith(tmpdir())
   ok('dataDir: default is not under tmpdir()', noTmp, resolveDataDir({}, {}, '/home/u'))
 
   // A boot with an empty persistent dir must adopt what the pre-0.41 location holds.
   const { execFileSync } = await import('node:child_process')
-  const worker = '/workspace/cad-studio/test/datadir-worker.mjs'
+  const worker = join(HERE, 'datadir-worker.mjs')
   const legacyTmp = join(TMPROOT, 'legacy-tmp')
   const legacyDir = join(legacyTmp, 'dsh-cad-studio')
   const adoptTo = join(TMPROOT, 'adopt-target')
@@ -2137,7 +2153,9 @@ endsolid t
   writeFileSync(join(legacyDir, 'state.json'), JSON.stringify({ version: 1, history: [], latest: null }))
   writeFileSync(join(legacyDir, 'cache', 'marker.txt'), 'legacy')
   const runWorker = (env) => JSON.parse(execFileSync(process.execPath, [worker], { encoding: 'utf8', env: { ...process.env, ...env } }).trim().split('\n').pop() || '{}')
-  const adopted = runWorker({ TMPDIR: legacyTmp, CAD_STUDIO_DATA_DIR: adoptTo })
+  // os.tmpdir() reads TEMP/TMP on Windows and TMPDIR elsewhere; set all three so
+  // the legacy location is the same one the child resolves.
+  const adopted = runWorker({ TMPDIR: legacyTmp, TEMP: legacyTmp, TMP: legacyTmp, CAD_STUDIO_DATA_DIR: adoptTo })
   ok('dataDir: legacy tmp dir adopted on boot', existsSync(join(adoptTo, 'cache', 'marker.txt')), JSON.stringify(adopted))
   ok('dataDir: adopted dir becomes the live one', adopted.dataDir === adoptTo, adopted.dataDir)
 

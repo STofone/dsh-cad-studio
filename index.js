@@ -2737,7 +2737,12 @@ const GLOBAL_MODELS_DIR = process.platform === 'win32'
 function sessionWorkspace(exec) {
   const session = exec?.agent?.session
   const cwd = session?.header?.cwd ?? session?.cwd
-  return typeof cwd === 'string' && cwd.startsWith('/') ? cwd : ''
+  if (typeof cwd !== 'string' || !cwd) return ''
+  // POSIX workspaces start with "/", Windows ones with a drive ("C:\\a") or a
+  // UNC prefix ("\\\\server\\share"); a leading-slash-only check silently
+  // sent every Windows session to the global model directory.
+  const absolute = cwd.startsWith('/') || /^[A-Za-z]:[\\/]/.test(cwd) || cwd.startsWith('\\\\')
+  return absolute ? cwd : ''
 }
 
 export function apply(ctx, config) {
@@ -6747,7 +6752,10 @@ __out = {"ok": True, "exported": ${JSON.stringify(target)}, "volume": round(scen
         let body = null
         try { body = JSON.parse(raw) } catch { body = null }
         const path = typeof body?.path === 'string' ? body.path.trim() : ''
-        if (!path || path.includes('\u0000') || !path.startsWith('/')) {
+        // Windows paths are absolute without a leading slash (C:\\a\\b), so
+        // accept both forms instead of rejecting every win32 file.
+        const absolute = path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path) || path.startsWith('\\\\')
+        if (!path || path.includes('\u0000') || !absolute) {
           return send(400, JSON.stringify({ error: 'bad path' }))
         }
         try {
