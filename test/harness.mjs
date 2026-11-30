@@ -2194,6 +2194,105 @@ endsolid t
   ok('palette: colourless parts still get the ramp', pal.paletteHex(plain, 'auto', 1, 'light', null) === '#3f844e', pal.paletteHex(plain, 'auto', 1, 'light', null))
 }
 
+// ---- 8i. issue #5: sheet fit, assembly metadata on disk, quiet read-onlys,
+//           and a script model's diagnostics -----------------------------------
+{
+  // (1) an explicit scale the sheet cannot hold must fit and say so, not push a
+  // row out of the frame (马克杯 A3 出图 layout 曾出现 y:-18.75).
+  const wide = join(TMPROOT, 'harness_wide.step')
+  await call('cad_studio_export', { target: wide, code: 'import Part\nscene = Part.makeBox(260, 40, 30)' })
+  const tight = await call('cad_studio_sheet', { target: join(TMPROOT, 'harness_wide_tight.svg'), source: wide, size: 'A3', scale: 4 })
+  const frameTop = 10, frameBottom = 297 - 10 - 40 - 6
+  const inside = (o) => (o.layout || []).every((v) => v.y >= frameTop - 0.01 && v.y + v.h <= frameBottom + 0.01)
+  ok('sheet: an oversized scale is clamped', tight.ok === true && tight.clipped === true && tight.scale < 4, `${tight.scale}/${tight.clipped}`)
+  ok('sheet: clamped layout stays inside the frame', inside(tight), JSON.stringify(tight.layout))
+  ok('sheet: clamping is explained', typeof tight.warn === 'string' && /放不下/.test(tight.warn), String(tight.warn))
+  const autoFit = await call('cad_studio_sheet', { target: join(TMPROOT, 'harness_wide_auto.svg'), source: wide, size: 'A3' })
+  ok('sheet: auto fit is not reported as clipped', autoFit.ok === true && autoFit.clipped === false, String(autoFit.clipped))
+  ok('sheet: auto layout stays inside the frame', inside(autoFit), JSON.stringify(autoFit.layout))
+
+  // (2) the scene file, not just the in-memory copy, must carry the assembly
+  // block: reopening the panel used to lose the joints and the title.
+  const part = join(TMPROOT, 'harness_asm_part.step')
+  await call('cad_studio_export', { target: part, code: 'import Part\nscene = Part.makeBox(20, 20, 20)' })
+  const asm = await call('cad_studio_assembly', {
+    parts: [{ name: 'blk', path: part }],
+    instances: [{ name: 'a', part: 'blk', at: [0, 0, 0] }, { name: 'b', part: 'blk', at: [40, 0, 0] }],
+    joints: [{ id: 'slide', instance: 'b', type: 'linear', axis: [1, 0, 0], min: 0, max: 40, value: 0 }],
+    title: 'harness_issue5_asm',
+  })
+  const asmFile = join(DATA_DIR, 'scenes', `${asm.sceneId}.json`)
+  const asmDisk = JSON.parse(readFileSync(asmFile, 'utf8'))
+  ok('assembly: scene file keeps its metadata', asmDisk.assembly && asmDisk.assembly.id === asm.assembly, JSON.stringify(asmDisk.assembly && asmDisk.assembly.id))
+  ok('assembly: scene file keeps the joints', Array.isArray(asmDisk.assembly?.joints) && asmDisk.assembly.joints.length === 1, String(asmDisk.assembly?.joints?.length))
+
+  // (3) read-only tools must not leave rows behind.
+  const rows = () => JSON.parse(readFileSync(join(DATA_DIR, 'state.json'), 'utf8')).history || []
+  const before = rows().length
+  await call('cad_studio_measure', { source: wide })
+  await call('cad_studio_check', { source: wide })
+  await call('cad_studio_drawing', { target: join(TMPROOT, 'harness_quiet.svg'), source: wide })
+  await call('cad_studio_sheet', { target: join(TMPROOT, 'harness_quiet2.svg'), source: wide })
+  await call('cad_studio_export', { target: join(TMPROOT, 'harness_quiet3.step'), source: wide })
+  ok('read-only tools publish nothing', rows().length === before, `${before} → ${rows().length}`)
+
+  // (4) a script model's print() and __out are its only diagnostics; both used
+  // to vanish, and triangles stayed at the value from the first build.
+  const name = 'harness_diag'
+  try { await call('cad_studio_doc', { action: 'delete', name }) } catch {}
+  const doc = await call('cad_studio_doc', {
+    action: 'create',
+    name,
+    params: { n: 1 },
+    script: 'import Part\nn = int(P.get("n", 1))\nprint("built n=" + str(n))\ns = Part.makeBox(10, 10, 10)\nfor i in range(1, n):\n    s = s.fuse(Part.makeBox(10, 10, 10, FreeCAD.Vector(12 * i, 0, 0)))\nscene = s\n__out = {"tag": "boxes-" + str(n)}',
+  })
+  ok('doc script: created', doc.ok === true, JSON.stringify(doc.error))
+  const tri0 = doc.triangles
+  const up = await call('cad_studio_doc', { action: 'update', name, params: { n: 3 } })
+  ok('doc script: print() comes back', typeof up.stdout === 'string' && /built n=3/.test(up.stdout), String(up.stdout).slice(-60))
+  ok('doc script: __out comes back', up.out && up.out.tag === 'boxes-3', JSON.stringify(up.out))
+  ok('doc script: triangles follow the rebuild', typeof tri0 === 'number' && typeof up.triangles === 'number' && up.triangles !== tri0, `${tri0} → ${up.triangles}`)
+  await call('cad_studio_doc', { action: 'delete', name })
+}
+
+// ---- 8j. issue #6: export/check/measure/drawing/sheet take an assembly ----
+{
+  const part = join(TMPROOT, 'harness_asm6_part.step')
+  await call('cad_studio_export', { target: part, code: 'import Part\nscene = Part.makeBox(20, 20, 10)' })
+  const asm = await call('cad_studio_assembly', {
+    parts: [{ name: 'blk', path: part }],
+    instances: [{ name: 'a', part: 'blk', at: [0, 0, 0] }, { name: 'b', part: 'blk', at: [40, 0, 0] }],
+    joints: [{ id: 'slide', instance: 'b', type: 'linear', axis: [1, 0, 0], min: 0, max: 40, value: 0 }],
+    title: 'harness_issue6_asm',
+  })
+  ok('issue6: assembly built', asm.ok === true && asm.instances === 2, JSON.stringify(asm.error))
+
+  const step = join(TMPROOT, 'harness_asm6_out.step')
+  const ex = await call('cad_studio_export', { assembly: asm.assembly, target: step, check: [step] })
+  ok('issue6: export takes an assembly', ex.ok === true && ex.instances === 2 && near(ex.volume, 8000, 1), JSON.stringify({ ok: ex.ok, inst: ex.instances, vol: ex.volume }))
+  ok('issue6: export read-back reports the written file', ex.ok === true && Array.isArray(ex.check) && ex.check[0].exists === true && ex.check[0].solids === 2 && ex.check[0].valid === true, JSON.stringify(ex.check && ex.check[0]))
+
+  const byTitle = await call('cad_studio_export', { model: 'harness_issue6_asm', target: join(TMPROOT, 'harness_asm6_title.step') })
+  ok('issue6: a unique title resolves the assembly', byTitle.ok === true && byTitle.assembly === asm.assembly, JSON.stringify({ ok: byTitle.ok, asm: byTitle.assembly }))
+
+  const m0 = await call('cad_studio_measure', { assembly: asm.assembly })
+  ok('issue6: measure reads the assembly', m0.ok === true && near(m0.volume, 8000, 1) && near(m0.bounds.x[1], 60, 0.01), JSON.stringify({ vol: m0.volume, x: m0.bounds?.x }))
+
+  await call('cad_studio_drive', { assembly: asm.assembly, joint: 'slide', value: 30 })
+  const m1 = await call('cad_studio_measure', { assembly: asm.assembly })
+  ok('issue6: measure follows the driven pose', m1.ok === true && near(m1.bounds.x[1], 90, 0.01), JSON.stringify(m1.bounds?.x))
+
+  const ex2 = await call('cad_studio_export', { assembly: asm.assembly, target: join(TMPROOT, 'harness_asm6_out2.step'), check: [join(TMPROOT, 'harness_asm6_out2.step')] })
+  ok('issue6: export follows the driven pose', ex2.ok === true && near(ex2.check[0].volume, 8000, 1) && ex2.check[0].solids === 2, JSON.stringify(ex2.check && ex2.check[0]))
+
+  const chk = await call('cad_studio_check', { assembly: asm.assembly })
+  ok('issue6: check reads the assembly', chk.ok === true && Array.isArray(chk.solids) && chk.solids.length === 2, JSON.stringify({ ok: chk.ok, n: chk.solids?.length }))
+  const sheet = await call('cad_studio_sheet', { assembly: asm.assembly, target: join(TMPROOT, 'harness_asm6_sheet.svg'), size: 'A3' })
+  ok('issue6: sheet draws the assembly', sheet.ok === true && Array.isArray(sheet.views), JSON.stringify({ ok: sheet.ok, views: sheet.views, err: sheet.error }))
+  const draw = await call('cad_studio_drawing', { assembly: asm.assembly, target: join(TMPROOT, 'harness_asm6_draw.svg') })
+  ok('issue6: drawing draws the assembly', draw.ok === true && Array.isArray(draw.views), JSON.stringify({ ok: draw.ok, views: draw.views, err: draw.error }))
+}
+
 // ---- 9. teardown --------------------------------------------------------
 for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [dispose warn]', e.message) } }
 ok('all tools unregistered on dispose', tools.size === 0, [...tools.keys()].join(','))
