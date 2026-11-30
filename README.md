@@ -418,3 +418,19 @@ MIT
 - 装配场景落盘时把 `assembly` 元数据一起写回场景文件，重载面板不会再丢关节和标题；
 - `measure / check / drawing / sheet / unfold / mesh / section / export` 默认不再往模型列表里塞一行（探针不再变成「场景」）；
 - `cad_studio_doc` 的脚本模型：`print()` 的内容回到 `stdout`，`__out` 里的自定义字段回到 `out`，`triangles` 随重建刷新 —— 以前脚本唯一的诊断通道被丢掉了，只剩 `errors: []`。
+
+## 原地重建装配、`deps` 的体积口径（0.43.1）
+
+两条都是「数看着对、其实错」的类型，所以单列：
+
+**原地重建会真的用你这次给的 `instances`**（以前不是）。对已有装配传 `assembly` + 新的 `instances` 时，过去的实现先用**旧记录的基础摆放**跑一遍关节求解，再把这个结果当发布位姿，于是新加的实例既不摆放也不进 `deps`，还一声不响。现在：
+
+- 显式传了 `instances`，就以它为新的基础摆放，发布前把关节/mate 叠上去；
+- `spec.parts / spec.instances` 随重建一起刷新，`deps` 不再描述上一次构建；
+- 实例被删掉时，指向它的关节与 mate 会被移除并**明确回报**：`warn: "原地重建移除了 1 个关节、0 个 mate（…）"`。
+
+**`deps` 说清「谁是大数」**：
+
+- 每条装配带 `totalVolume`，与 `cad_studio_scene {action:"list"}` 的 `volume`、`cad_studio_assembly {measure:true}` 的 `totalVolume` 三者同源、逐值相等；
+- `files[]` 里原来的 `volume` 改名 `partVolume` —— 它从来不是「这个部件贡献给装配的体积」（5 个零件 6 个实例时两者差一个实例数），旧名字就是在诱导误读；
+- `relink` / `rebuild` 返回 `volumeBefore / volumeAfter / volumeDelta`，判断「换了文件整体变小了 4,391.79」不用再去别处捞数。
