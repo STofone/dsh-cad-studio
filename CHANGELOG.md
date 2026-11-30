@@ -2,6 +2,11 @@
 
 只记「用户能感觉到」的变化。每条后面括号里是它关掉的 issue / PR。
 
+## 0.43.4
+
+- 修 #15：`state.json` 的 `latest` 指针不再丢字段（`docKey`/`parts`/`volume`…）。面板按 `docKey` 取外观，取不到就退回调色板，于是手动挑的颜色/透明度/显隐看着像没保存，重启后尤其明显。（#15 / #16）
+- README 加动图 `docs/demo.gif`（视口旋转、点行选中、切前视/等轴）。
+
 ## 0.43.3
 
 - `package.json` 补 `engines`（`dsh >= 0.2.2-rc.3 < 0.3.0`、`node >= 20`）：以前没声明，装到太老的 DSH 上不会报错、只会莫名不工作。
@@ -58,3 +63,50 @@
 ## 0.36.0
 
 - Windows 支持：发现 `freecadcmd.exe`（`Program Files` 下带版本号的目录、`%LOCALAPPDATA%`、PATH），`winget` / `choco` 一键安装，`node test\win-probe.mjs` 自检。
+
+## 附录：几个值得记住的缺陷
+
+### issue #1 的 7 条缺陷
+
+上游仓库 issue #1 报的 7 条，逐条的状态与验证方式：
+
+| # | 缺陷 | 处理 |
+|---|---|---|
+| 1 | Windows 上找不到 `freecadcmd`、也没有包管理器 | 0.36.0 发现路径 + winget/choco；真机 Windows 11 验证 `env.binary=C:\Program Files\FreeCAD 1.1\bin\freecadcmd.exe` |
+| 2 | 文本产物按系统码页写盘（中文 SVG 变乱码） | 所有文本走 `_write_text()`（UTF-8、`newline="\n"`），SVG 带 `<?xml version="1.0" encoding="UTF-8"?>` |
+| 3 | `sheet` 把圆弧拆成垃圾折线、尺寸全错 | 不再解析 `d=`：每个视图一个矩阵包住原样片段，圆弧/样条原样保留；回归断言 100×60 与 `<circle` 保留 |
+| 4 | `drawing` 视图被裁、前/右视转 90°、整图上下镜像 | 去掉整图 `scale(1,-1)`，每视图 `_view_place` 定位；前视 100×10、右视 60×10 成断言 |
+| 5 | `bounds` 用 `BoundBox` 偏大 | 11 处改 `optimalBoundingBox()`（干涉粗筛仍用 `BoundBox`，那是包络判断） |
+| 6 | `section` 把内孔也加进面积 | 按嵌套深度定符号，孔取负，并回报每环 `rings[{area,perimeter,center,hole}]` |
+| 7 | `mesh.fillHoles` 传 float 给 `fillupHoles(int)` | schema 改 `integer`，语义写明「按边数上限合并洞」，浮点会四舍五入 |
+
+附录 A 的工具面不一致也一并统一：`measure` / `check` / `section` / `unfold` 现在都接受 `model=`（不必先导出文件），`drawing` 也接受 `model=`；`cad_studio_drive` 的返回带上 `translate` / `rot`，能看出零件被驱动到哪里。
+
+### issue #2：安装 FreeCAD 不再卡死 dsh
+
+`cad_studio_setup action=install` 以前用 `spawnSync` 跑包管理器，**在 dsh web 的主线程上同步等**——装 FreeCAD（1 GB）期间所有会话、所有面板全停摆，最长 15 分钟（真机上表现为「dsh 卡死，只能手动结束进程」）。
+
+现在：
+
+- 安装是**后台任务**：`install` 立刻返回 `{ started: true, ... }`，事件循环不被占用；`action=status`（或 `setupStatus().install`）给 `{running, elapsedSec, ok, error, tail}`。
+- 面板「安装 FreeCAD」按钮走同一条非阻塞路径。
+- 超时上限 30 分钟，到点杀掉子进程并写清原因，而不是无声挂着。
+- **装完能被发现**：winget 的 per-user 安装落在 `%LOCALAPPDATA%\Programs\FreeCAD 1.1\bin`（目录带版本号），原来只试固定名 `Programs\FreeCAD\bin`。现在 Program Files 与 `%LOCALAPPDATA%\Programs` 都用同一条「枚举 `FreeCAD*`」规则（`freeCadDirsUnder`）。
+- winget 参数补 `--disable-interactivity`（NSIS 安装器仍可能自己弹窗）；Windows 上 doctor 的提示改成「按当前用户安装，不需要管理员」，不再说「需要 root」。
+
+验证：`cad_studio_setup {action:"install"}` 在已装环境下 **44 ms** 返回；`freeCadDirsUnder('<local>/Programs')` 能列出 `FreeCAD 1.1\bin`。
+
+### issue #3：检测吃的是驱动后的位姿
+
+`measure` / `interference` 以前把**本次入参里的原始摆放**交给 Python，而面板显示的是**关节/mate/爆炸求解后**的位姿——两条真相源。于是把关节驱动到让两块完全重合，`interference` 照样报 `[]`，并且这次「看一眼检测」还会把面板场景写回原始摆放（关节滑条却仍是驱动值）。
+
+现在：
+
+- **检测与发布同一个位姿**：重建已有装配时，先用 `assembleScene(record)` 求出位姿（含本次 `joints` 入参），再把 3×3 + 平移作为矩阵交给 Python 建 `Placement`。`measure` 的 bounds、`interference` 的体积、面板里看到的，现在是同一次求解的结果。
+- **检测不再改动位姿**：`base`（关节锚定的未驱动摆放）单独保留，发布出去的求解位姿绝不会被当成 `base` 写回——否则下一次驱动会把关节算两遍。调用检测前后，`scene.instances` 与 `joint.value` 都不变。
+- **新建装配同时声明关节**：这条路径原来只在基础位姿上算检测，现在声明完关节会再算一次（`publish:false`，不多发场景）。
+- **`cad_studio_drive` 回传位姿**：返回 `translate`（如线性关节滑到 `[0,0,0]`）与 9 个数的 `rot`，来自发布后的场景，而不是关节对象（它上面从来没有这两个字段）。
+- **`assembly:"new"` 不再把标题写成 `new`**：`title` 现在会被采纳；其它字符串仍按「标题即名字」处理（历史行为）。
+- **原地重建可以只给 id**：`{assembly:"asm-5", measure:true}` 不再要求重发 `parts` / `instances`，缺的参数从 `record.spec` 补全；显式传入的仍以调用方为准。
+
+验证（`test/harness.mjs` 第 8g 节 12 条）：100×60×10 两块，B 在 z=30，线性关节 `-30` → `interference` 报 `[{a:"A",b:"B",volume:60000}]`、`measure` 里 B 的 bounds 为 `[0,0,0]..[100,60,10]`；再调一次检测后场景平移仍是 `[0,0,0]`、关节值仍是 `-30`；`drive` 回 `translate:[0,0,0]`、`rot` 长度 9。
