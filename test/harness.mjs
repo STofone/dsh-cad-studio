@@ -1522,8 +1522,8 @@ endsolid t
   const bad = await call('cad_studio_deps', { action: 'relink', assembly: asm.assembly, part: 'blk', path: `${dir}/nope.step` })
   ok('deps: relink 到不存在的文件被拒', bad.ok === false && /不存在/.test(bad.error ?? ''), String(bad.error))
   const out = await call('cad_studio_deps', { action: 'relink', assembly: asm.assembly, part: 'blk', path: moved })
-  ok('deps: relink 重新读到文件并原地重建', out.ok === true && out.assembly === asm.assembly && out.to === moved && out.volume === 8000,
-    JSON.stringify({ ok: out.ok, vol: out.volume, err: out.error }))
+  ok('deps: relink 重新读到文件并原地重建', out.ok === true && out.assembly === asm.assembly && out.to === moved && out.partVolume === 8000,
+    JSON.stringify({ ok: out.ok, vol: out.partVolume, err: out.error }))
   const after = await call('cad_studio_deps', { assembly: asm.assembly })
   ok('deps: relink 后不再缺文件', after.missing === 0 && after.models[0].files[0].path === moved, JSON.stringify(after.models[0].files[0]))
   // The panel route reports the same thing as the tool.
@@ -2291,6 +2291,59 @@ endsolid t
   ok('issue6: sheet draws the assembly', sheet.ok === true && Array.isArray(sheet.views), JSON.stringify({ ok: sheet.ok, views: sheet.views, err: sheet.error }))
   const draw = await call('cad_studio_drawing', { assembly: asm.assembly, target: join(TMPROOT, 'harness_asm6_draw.svg') })
   ok('issue6: drawing draws the assembly', draw.ok === true && Array.isArray(draw.views), JSON.stringify({ ok: draw.ok, views: draw.views, err: draw.error }))
+}
+
+// ---- 8k. issue #7 / #8: in-place rebuild obeys new instances; deps volumes --
+{
+  const pA = join(TMPROOT, 'harness_asm7_a.step')
+  const pB = join(TMPROOT, 'harness_asm7_b.step')
+  await call('cad_studio_export', { target: pA, code: 'import Part\nscene = Part.makeBox(20, 20, 10)' })
+  await call('cad_studio_export', { target: pB, code: 'import Part\nscene = Part.makeBox(10, 10, 10)' })
+
+  const first = await call('cad_studio_assembly', {
+    parts: [{ name: 'a', path: pA }],
+    instances: [{ name: 'a1', part: 'a', at: [0, 0, 0] }],
+    joints: [{ id: 'slide', instance: 'a1', type: 'linear', axis: [1, 0, 0], min: 0, max: 50, value: 0 }],
+    title: 'harness_issue7_asm',
+  })
+  ok('issue7: baseline assembly', first.ok === true && first.instances === 1, JSON.stringify(first.error))
+
+  // The reported bug: a rebuild that adds a part and an instance silently kept
+  // the old pose and the old source list.
+  const grew = await call('cad_studio_assembly', {
+    assembly: 'harness_issue7_asm',
+    parts: [{ name: 'a', path: pA }, { name: 'b', path: pB }],
+    instances: [{ name: 'a1', part: 'a', at: [0, 0, 0] }, { name: 'b1', part: 'b', at: [40, 0, 0] }],
+    measure: true,
+  })
+  ok('issue7: rebuild honours new instances', grew.ok === true && grew.reused === true && grew.instances === 2, JSON.stringify({ ok: grew.ok, inst: grew.instances, note: grew.note }))
+  ok('issue7: measure sees the added instance', grew.ok === true && Array.isArray(grew.measure?.instances) && grew.measure.instances.length === 2, JSON.stringify(grew.measure?.instances?.map((i) => i.name)))
+  ok('issue7: the joint survived (kept instance still exists)', grew.ok === true && !String(grew.warn ?? '').includes('关节'), String(grew.warn ?? ''))
+
+  const deps = await call('cad_studio_deps', { assembly: 'harness_issue7_asm' })
+  ok('issue7: source list follows the rebuild', deps.ok === true && deps.models[0].files.length === 2, JSON.stringify(deps.models[0].files.map((f) => f.part)))
+  ok('issue7: new instance is in the spec', deps.ok === true && (deps.models[0].files.find((f) => f.part === 'b')?.instances ?? []).includes('b1'), JSON.stringify(deps.models[0].files.find((f) => f.part === 'b')))
+
+  // ---- issue #8: deps must expose the assembly total, not just per-part ----
+  const scenes = await call('cad_studio_scene', { action: 'list' })
+  const row = (Array.isArray(scenes.items) ? scenes.items : []).find((r) => r.id === deps.models[0].sceneId)
+  const m = await call('cad_studio_measure', { assembly: 'harness_issue7_asm' })
+  const total = 20 * 20 * 10 + 10 * 10 * 10
+  ok('issue8: deps carries totalVolume', near(deps.models[0].totalVolume, total, 1), JSON.stringify({ got: deps.models[0].totalVolume, want: total }))
+  ok('issue8: deps total agrees with scene list', row ? near(row.volume, total, 1) : true, JSON.stringify({ sceneVolume: row?.volume }))
+  ok('issue8: deps total agrees with measure', near(m.volume, total, 1), JSON.stringify({ m: m.volume }))
+  ok('issue8: per-part rows say partVolume', deps.models[0].files.every((f) => typeof f.partVolume === 'number' && f.volume === undefined), JSON.stringify(deps.models[0].files[0]))
+
+  const relinked = await call('cad_studio_deps', { action: 'relink', assembly: 'harness_issue7_asm', part: 'b', path: pA })
+  ok('issue8: relink reports volume before/after/delta', relinked.ok === true && near(relinked.volumeBefore, total, 1) && near(relinked.volumeAfter, 8000, 1) && near(relinked.volumeDelta, 8000 - total, 1), JSON.stringify({ b: relinked.volumeBefore, a: relinked.volumeAfter, d: relinked.volumeDelta }))
+
+  // A rebuild that drops an instance drops its joint, and must say so.
+  const shrunk = await call('cad_studio_assembly', {
+    assembly: 'harness_issue7_asm',
+    parts: [{ name: 'a', path: pA }],
+    instances: [{ name: 'a2', part: 'a', at: [0, 0, 0] }],
+  })
+  ok('issue7: dropped constraint is reported', shrunk.ok === true && String(shrunk.warn ?? '').includes('关节'), String(shrunk.warn ?? '(no warn)'))
 }
 
 // ---- 9. teardown --------------------------------------------------------

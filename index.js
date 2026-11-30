@@ -1521,7 +1521,7 @@ class FreeCadBridge {
   /** Replace the parts/placements of an existing assembly, keeping its joints,
    * mates and saved look. Re-running `cad_studio_assembly` with `assembly` uses
    * this: the model keeps its identity while its geometry changes. */
-  rebaseAssembly(record, { title, sceneId, scene, base = null }) {
+  rebaseAssembly(record, { title, sceneId, scene, base = null, spec = null }) {
     record.title = title ?? record.title
     record.sceneId = sceneId
     record.parts = scene.parts
@@ -1539,10 +1539,19 @@ class FreeCadBridge {
     // A mate or joint naming an instance that no longer exists would silently
     // do nothing, so drop those rather than keep dead rows in the panel.
     const names = new Set(record.base.map((b) => b.name))
+    const jointsBefore = (record.joints ?? []).length
+    const matesBefore = (record.mates ?? []).length
     record.joints = (record.joints ?? []).filter((j) => names.has(j.instance))
     record.mates = (record.mates ?? []).filter((m) => names.has(m.a) && names.has(m.b))
-    // A rebuild re-reads every part file, so "built" time is now.
-    if (record.spec) record.spec.builtAt = Date.now()
+    // An instance that disappeared takes its joints/mates with it. Count them:
+    // a rebuild that silently dropped a constraint must not look like a clean one.
+    record.droppedJoints = jointsBefore - record.joints.length
+    record.droppedMates = matesBefore - record.mates.length
+    // A rebuild re-reads every part file, so "built" time is now. A caller that
+    // passed a new source list replaces the old one — otherwise `deps` keeps
+    // describing the previous build after an in-place rebuild added parts.
+    if (spec) record.spec = { ...spec, builtAt: Date.now() }
+    else if (record.spec) record.spec.builtAt = Date.now()
     return record
   }
 
@@ -4501,8 +4510,13 @@ required: ['ops'],
       // scene is the solved one (base placement + joints + mates + explode), so
       // the geometry/measure/interference run is fed that pose too — otherwise
       // interference reports on a pose nobody is looking at.
+      // Placements passed this time become the new base. Solving the OLD record's
+      // joints on top of them is the only way an in-place rebuild can honour
+      // added or removed instances, so when the caller spoke we skip the ghost
+      // solve and republish on the new base below.
+      const gaveInstances = Array.isArray(instances) && instances.length > 0 && instances !== specInstances
       let solved = null
-      if (reuse) {
+      if (reuse && !gaveInstances) {
         const ghost = { ...reuse, joints: (reuse.joints ?? []).map((j) => ({ ...j })), mates: (reuse.mates ?? []).map((m) => ({ ...m })) }
         for (const spec of joints ?? []) {
           try { bridge.setJoint(ghost, spec) } catch {}
@@ -4531,7 +4545,9 @@ required: ['ops'],
           title: title || reuse.title,
           sceneId: out.sceneId,
           scene,
-          base: Array.isArray(instances) && instances !== specInstances ? baseFromSpec(instances) : reuse.base,
+          base: gaveInstances ? baseFromSpec(instances) : reuse.base,
+          // The source list follows the rebuild: same files, new placements.
+          spec: { parts: used.map((p) => ({ name: p.name, path: p.path, ...(p.color ? { color: p.color } : {}) })), instances },
         })
         : bridge.registerAssembly({
           id: asmId,
@@ -4548,6 +4564,10 @@ required: ['ops'],
           spec: { parts: used.map((p) => ({ name: p.name, path: p.path, ...(p.color ? { color: p.color } : {}) })), instances },
           base: baseFromSpec(instances),
         })
+      if (record.droppedJoints || record.droppedMates) {
+        out.warn = [out.warn, `原地重建移除了 ${record.droppedJoints} 个关节、${record.droppedMates} 个 mate（它们指向的实例已不存在）`]
+          .filter(Boolean).join('；')
+      }
       for (const spec of joints ?? []) {
         try {
           bridge.setJoint(record, spec)
@@ -4629,7 +4649,23 @@ required: ['ops'],
   // breaks the next rebuild, and the failure only surfaces deep in a Python
   // traceback, so the files are listed with their state and can be repointed.
 
+  // The assembly total lives on the scene ROW (`history`), the same number
+  // `scene list` and `measure.totalVolume` use — the in-memory scene object does
+  // not carry it. Falls back to summing placed instances when the row is gone.
+  const sceneVolumeOf = (sceneId) => {
+    const row = bridge.history.find((h) => h.id === sceneId)
+    if (row && Number.isFinite(Number(row.volume))) return round6(Number(row.volume))
+    const scene = bridge.scenes.get(sceneId)
+    const byId = new Map((scene?.parts ?? []).map((p) => [p.id, Number(p.volume) || 0]))
+    return round6((scene?.instances ?? []).reduce((n, i) => n + (byId.get(i.part) ?? 0), 0))
+  }
+
   const specRows = (record) => (record.spec?.parts ?? []).map((p) => {
+    const scene = bridge.scenes.get(record.sceneId)
+    // Per-part volume, NOT a share of the assembly: with 5 parts and 6 instances
+    // the two differ, and reading one as the other is the mistake this field name
+    // used to invite. The assembly total lives one level up (`totalVolume`).
+    const partVolume = round6(Number((scene?.parts ?? []).find((x) => x.id === p.name)?.volume ?? 0))
     let exists = false
     let bytes = 0
     let modified = ''
@@ -4650,6 +4686,7 @@ required: ['ops'],
       bytes,
       modified,
       changed: Boolean(exists && builtAt && mtimeMs > builtAt + 1000),
+      partVolume,
       color: Array.isArray(p.color) ? p.color : null,
       instances: (record.spec?.instances ?? []).filter((i) => i.part === p.name).map((i) => i.name),
     }
@@ -4671,6 +4708,7 @@ required: ['ops'],
       if (idx < 0) return { ok: false, error: `这个装配里没有零件：${name}（有 ${record.spec.parts.map((p) => p.name).join(', ')}）` }
       if (!existsSync(next)) return { ok: false, error: `文件不存在：${next}` }
       const before = { ...record.spec.parts[idx] }
+      const volumeBefore = sceneVolumeOf(record.sceneId)
       record.spec.parts[idx] = { ...before, path: next }
       const py = assemblyScript(record.spec.parts, record.spec.instances, '', false, false)
       const out = await bridge.run(py, { title: record.title, docKey: `asm:${record.id}` })
@@ -4693,7 +4731,10 @@ required: ['ops'],
         from: before.path,
         to: next,
         instances: record.spec.instances.length,
-        volume: round6(Number(scene.parts.find((p) => p.id === name)?.volume ?? 0)),
+        partVolume: round6(Number(scene.parts.find((p) => p.id === name)?.volume ?? 0)),
+        volumeBefore,
+        volumeAfter: sceneVolumeOf(published.id),
+        volumeDelta: round6(sceneVolumeOf(published.id) - volumeBefore),
         missingParts: specRows(record).filter((f) => !f.exists).map((f) => f.part),
       }
   }
@@ -4733,6 +4774,9 @@ required: ['ops'],
             title: r.title,
             sceneId: r.sceneId,
             tracked: Boolean(r.spec),
+            // Same number the panel and `scene list` show: read it from the
+            // scene, never re-sum the parts (a shared part appears per instance).
+            totalVolume: sceneVolumeOf(r.sceneId),
             files,
             missingParts: files.filter((f) => !f.exists).map((f) => f.part),
             // Files edited after the build: the geometry on screen is older.
@@ -4768,6 +4812,7 @@ required: ['ops'],
           return { name, path: file, ...(raw.color !== undefined ? { color: raw.color } : {}) }
         })
         const placed = Array.isArray(instances) && instances.length ? instances : (record.spec?.instances ?? [])
+        const volumeBefore = sceneVolumeOf(record.sceneId)
         if (!placed.length) return { ok: false, error: 'rebuild 还需要 instances（或先有一次用 cad_studio_assembly 建的实例布局）' }
         const out = await bridge.run(assemblyScript(spec, placed, '', false, false), { title: record.title, docKey: `asm:${record.id}` })
         if (!out.ok || !out.sceneId) return { ok: false, error: out.error ?? '重新读取文件失败', stderr: out.stderr ?? '' }
@@ -4776,7 +4821,18 @@ required: ['ops'],
         record.spec = { parts: spec, instances: placed }
         bridge.rebaseAssembly(record, { title: record.title, sceneId: out.sceneId, scene })
         const published = await bridge.republishAssembly(record)
-        return { ok: true, assembly: record.id, sceneId: published.id, tracked: true, files: specRows(record).length, instances: placed.length }
+        return {
+          ok: true,
+          assembly: record.id,
+          sceneId: published.id,
+          tracked: true,
+          files: specRows(record).length,
+          instances: placed.length,
+          totalVolume: sceneVolumeOf(published.id),
+          volumeBefore,
+          volumeAfter: sceneVolumeOf(published.id),
+          volumeDelta: round6(sceneVolumeOf(published.id) - volumeBefore),
+        }
       }
       if (mode === 'delete') {
         if (!assembly) return { ok: false, error: 'delete 需要 assembly（asm-N 或标题）' }
