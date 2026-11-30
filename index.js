@@ -1952,6 +1952,10 @@ print("${BEGIN}" + __json.dumps(_safe(_payload)) + "${END}", flush=True)\n`
           resolvePromise({ rc: -1, out, err: String(e?.message ?? e) })
         })
       })
+      const stdoutStart = result.out.indexOf(BEGIN)
+      // Everything before the marker is the script's own print() output: a
+      // diagnostic channel that used to be dropped on the floor.
+      const printed = (stdoutStart > 0 ? result.out.slice(0, stdoutStart) : '').trim()
       const marker = result.out.indexOf(BEGIN)
       if (marker < 0) {
         const rawErr = result.err.slice(-4000)
@@ -1984,6 +1988,7 @@ print("${BEGIN}" + __json.dumps(_safe(_payload)) + "${END}", flush=True)\n`
       }
       if (publish === false) delete value.scene
       const clean = { ok: true, ...value }
+      if (printed) clean.stdout = printed.length > 4000 ? printed.slice(-4000) : printed
       clean.published = Boolean(clean.sceneId)
       if (!clean.published && publishHint) {
         clean.hint = 'nothing published: bind the shape you want shown to a `scene` variable (or __out["scene"])'
@@ -3226,9 +3231,70 @@ if not _shapes:
   // Tools that take (source | code) also accept `model`: the geometry already
   // lives in a saved document, and making callers rebuild it from a file path is
   // how the same shape ends up described twice.
-  const srcFrom = async ({ source, code, model }) => {
-    if (typeof model === 'string' && model) return (await modelShapes(model)) || null
-    return shapesFrom({ source, code })
+  // An assembly is geometry the kernel must not re-derive from a file path by
+  // hand: its instances carry solved joint/mate poses, and a caller who copies
+  // those numbers into `code` gets a silently wrong compound (issue #6).
+  const assemblyShapes = (record) => {
+    if (!record.spec) {
+      return { error: `${record.id} 没有记录来源文件（0.24 之前建的装配）；用 cad_studio_deps {action:'rebuild', assembly:'${record.id}', parts:[{name,path},…]} 补记一次` }
+    }
+    const byName = new Map(record.spec.parts.map((part) => [part.name, part]))
+    const items = assembleScene(record).instances.map((inst) => {
+      const file = byName.get(inst.part)
+      return { path: file?.path ?? '', rot: inst.rot, translate: inst.translate }
+    })
+    const py = `${PRELUDE}
+import Part, FreeCAD, json as _json
+_ITEMS = _json.loads(${JSON.stringify(JSON.stringify(items))})
+_shapes = []
+_SKIPPED = []
+for _it in _ITEMS:
+    _p = _it.get("path") or ""
+    if not _p or not os.path.exists(_p):
+        _SKIPPED.append(_p)
+        continue
+    _s = Part.Shape()
+    _s.read(_p)
+    _r = _it["rot"]; _t = _it["translate"]
+    _m = FreeCAD.Matrix(_r[0], _r[1], _r[2], _t[0],
+                        _r[3], _r[4], _r[5], _t[1],
+                        _r[6], _r[7], _r[8], _t[2],
+                        0.0, 0.0, 0.0, 1.0)
+    _s.transformShape(_m)
+    _shapes.append(_s)
+if not _shapes:
+    __out = {"ok": False, "error": "这个装配的零件文件都读不到：" + ", ".join(_SKIPPED)}
+`
+    return {
+      py,
+      meta: { assembly: record.id, title: record.title, instances: items.length, parts: record.spec.parts.length },
+    }
+  }
+
+  // `model=` may name a document or an assembly, and `assembly=` names the
+  // latter explicitly. Both resolve to a python prelude that binds `_shapes`.
+  const srcFrom = async ({ source, code, model, assembly }) => {
+    const explicit = String(assembly ?? '').trim()
+    const looksLikeAssembly = typeof model === 'string' && /^asm-\d+$/i.test(model.trim())
+    if (explicit || looksLikeAssembly) {
+      const want = explicit || model.trim()
+      let record
+      try { record = findAssembly(want) } catch (error) { return { error: String(error?.message ?? error) } }
+      if (!record) return { error: `没有这个装配：${want}` }
+      return assemblyShapes(record)
+    }
+    if (typeof model === 'string' && model) {
+      const doc = await modelShapes(model)
+      if (doc) return { py: doc }
+      // A title is an acceptable name too, but only when it is unambiguous.
+      try {
+        const record = findAssembly(model)
+        if (record) return assemblyShapes(record)
+      } catch {}
+      return null
+    }
+    const py = shapesFrom({ source, code })
+    return py ? { py } : null
   }
 
   const writeShapeFile = (target, src, opts = {}) => {
@@ -3315,7 +3381,7 @@ else:
     if _stl:
         __out["stl"] = {"path": _stl, "bytes": os.path.getsize(_stl)}
 `
-    return bridge.run(py, { title: `export → ${target}`, publishHint: false })
+    return bridge.run(py, { title: `export → ${target}`, publish: false, publishHint: false })
   }
 
   tool({
@@ -3330,18 +3396,23 @@ else:
         model: { type: 'string', description: 'Export a saved model document by name (feature or script model) instead of a file or a script.' },
         minVolume: { type: 'number', description: 'Drop solids smaller than this (mm³). Use it to keep round wires and dust out of a print file; the return says how many were filtered.' },
         alsoStl: { type: 'boolean', description: 'Also write an STL next to the target (a light file for viewers that do not read STEP).' },
+        check: { type: 'array', items: { type: 'string' }, description: 'Paths to read back after writing (e.g. the file you just exported): each gets {exists, bytes, solids, faces, shells, volume, valid}. A file that opens but is invalid is the failure this catches.' },
         unify: { type: 'boolean', description: 'Merge coplanar seams left by fuse/cut before writing (default true). A boolean chain can leave 174 faces where 64 is right; volume is identical either way, so only faces/bytes show it. Pass false to keep the raw topology.' },
       },
-      required: ['target'],
+              assembly: { type: 'string', description: 'An assembly id (asm-3) or its unique title: its instances are placed with the solved joint/mate pose, so export/drawing/measure see what the panel shows instead of a hand-copied compound.' },
+required: ['target'],
       additionalProperties: false,
     },
     output: {
       schema: { type: 'object', properties: { ok: { type: 'boolean' }, path: { type: 'string' }, bytes: { type: 'number' } } },
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
-    execute: async ({ target, source, code, model, minVolume, alsoStl, unify }) => {
+    execute: async ({ target, source, code, model, assembly, minVolume, alsoStl, unify, check }) => {
       if (!target || extOf(target) === '') return { ok: false, error: 'target must be an absolute path with an extension' }
-      if (typeof model === 'string' && model) {
+      const docFile = typeof model === 'string' && model
+        ? bridge.modelsCandidates().map((d) => join(d, `${model}.json`)).find((f) => existsSync(f))
+        : ''
+      if (docFile && !assembly) {
         const dirs = bridge.modelsCandidates()
         const dir = dirs.find((d) => existsSync(join(d, `${model}.json`))) || dirs[0]
         const doc = await readModel(model, dir)
@@ -3349,13 +3420,41 @@ else:
         const exported = await exportModelStep(doc, target, { unify })
         return { ...exported, source: `model:${model}` }
       }
-      const src = await srcFrom({ source, code, model })
+      const srcInfo = await srcFrom({ source, code, model, assembly })
+      if (!srcInfo) return { ok: false, error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
+      if (srcInfo.error) return { ok: false, error: srcInfo.error }
+      const src = srcInfo.py
       if (!src) return { ok: false, error: 'pass either source (a model file) or code (FreeCAD Python)' }
       const out = await writeShapeFile(target, src, { minVolume, alsoStl, unify })
       // Keep the two numbers apart on purpose: `volume` is what was written,
       // `sourceVolume` is what the input held. Mixing them is how a batch export
       // gets mistaken for the part it produced.
-      return { ...out, source: typeof source === 'string' ? source : '' }
+      const result = { ...out, source: typeof source === 'string' ? source : '' }
+      if (srcInfo.meta) { result.assembly = srcInfo.meta.assembly; result.instances = srcInfo.meta.instances; result.parts = srcInfo.meta.parts }
+      // A written file is a claim: read it back so "exported" means "opens, has
+      // solids and is valid", not "the write returned 0".
+      const probes = Array.isArray(check) ? check.filter((x) => typeof x === 'string' && x.trim()) : []
+      if (probes.length) {
+        result.check = []
+        for (const file of probes) {
+          const back = await bridge.run(`${PRELUDE}
+import os, Part
+_p = ${JSON.stringify(String(file))}
+if not os.path.exists(_p):
+    __out = {"ok": True, "path": _p, "exists": False}
+else:
+    _s = Part.Shape()
+    _s.read(_p)
+    __out = {"ok": True, "path": _p, "exists": True, "bytes": os.path.getsize(_p),
+             "solids": len(_s.Solids), "faces": len(_s.Faces), "shells": len(_s.Shells),
+             "volume": round(_s.Volume, 3), "valid": bool(_s.isValid())}
+`, { title: 'read back', publish: false, publishHint: false })
+          result.check.push(back.ok
+            ? { path: back.path, exists: back.exists === true, bytes: back.bytes ?? 0, solids: back.solids ?? 0, faces: back.faces ?? 0, shells: back.shells ?? 0, volume: back.volume ?? 0, valid: back.valid === true }
+            : { path: String(file), exists: true, error: back.error ?? 'read back failed', valid: false })
+        }
+      }
+      return result
     },
   })
 
@@ -3372,6 +3471,7 @@ else:
         views: { type: 'array', items: { type: 'string' }, description: 'Subset of ["top","front","right"] (default all three).' },
         scale: { type: 'number', description: 'Drawing scale (default 1.0).' },
       },
+        assembly: { type: 'string', description: 'An assembly id (asm-3) or its unique title: its instances are placed with the solved joint/mate pose, so the drawing matches what the panel shows.' },
       required: ['target'],
       additionalProperties: false,
     },
@@ -3379,15 +3479,11 @@ else:
       schema: { type: 'object', properties: { ok: { type: 'boolean' }, path: { type: 'string' }, views: { type: 'array', items: { type: 'string' } } } },
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
-    execute: async ({ target, source, code, model, views, scale }) => {
-      let src = ''
-      if (typeof model === 'string' && model) {
-        src = await modelShapes(model)
-        if (!src) return { ok: false, error: `没有这个模型：${model}` }
-      } else {
-        src = shapesFrom({ source, code })
-        if (!src) return { ok: false, error: 'pass either source (a model file), model (a saved document) or code (FreeCAD Python)' }
-      }
+    execute: async ({ target, source, code, model, assembly, views, scale }) => {
+      const srcInfo = await srcFrom({ source, code, model, assembly })
+      if (!srcInfo) return { ok: false, error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
+      if (srcInfo.error) return { ok: false, error: srcInfo.error }
+      const src = srcInfo.py
       const wanted = Array.isArray(views) && views.length ? views : ['top', 'front', 'right']
       const py = `${PRELUDE}
 ${src}
@@ -3433,7 +3529,7 @@ else:
              "views": _wanted, "sheet_mm": [round(_sheet_w, 1), round(_sheet_h, 1)],
              "extents": {_v: [round(_ext[_v][0], 2), round(_ext[_v][1], 2)] for _v in _wanted}}
 `
-      return bridge.run(py, { title: `drawing → ${target}`, publishHint: false })
+      return bridge.run(py, { title: `drawing → ${target}`, publish: false, publishHint: false })
     },
   })
 
@@ -3457,6 +3553,7 @@ else:
         dims: { type: 'boolean', description: 'Draw overall dimension lines (default true).' },
         dxf: { type: 'boolean', description: 'Also write a sidecar .dxf next to the SVG.' },
       },
+        assembly: { type: 'string', description: 'An assembly id (asm-3) or its unique title: its instances are placed with the solved joint/mate pose, so the drawing matches what the panel shows.' },
       required: ['target'],
       additionalProperties: false,
     },
@@ -3464,17 +3561,12 @@ else:
       schema: { type: 'object', properties: { ok: { type: 'boolean' }, path: { type: 'string' }, scale: { type: 'number' } } },
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
-    execute: async ({ target, source, code, model, size, projection, views, scale, title, number, material, dims, dxf }) => {
+    execute: async ({ target, source, code, model, assembly, size, projection, views, scale, title, number, material, dims, dxf }) => {
       if (!target || extOf(target) !== 'svg') return { ok: false, error: 'target must be a .svg path' }
-      let src = ''
-      if (typeof model === 'string' && model) {
-        src = await modelShapes(model)
-        if (!src) return { ok: false, error: `没有这个模型：${model}` }
-      } else {
-        const x = shapesFrom({ source, code })
-        if (!x) return { ok: false, error: 'pass either source (a model file), model (a saved document) or code' }
-        src = x
-      }
+      const srcInfo = await srcFrom({ source, code, model, assembly })
+      if (!srcInfo) return { ok: false, error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
+      if (srcInfo.error) return { ok: false, error: srcInfo.error }
+      const src = srcInfo.py
       const wanted = Array.isArray(views) && views.length ? views : ['front', 'top', 'right']
       const py = `${PRELUDE}
 ${src}
@@ -3502,14 +3594,37 @@ else:
     if _missing:
         __out = {"ok": False, "error": "无法为这些视图找到保持手性的投影方向：" + ", ".join(_missing)}
     else:
-        _need_w = max(_views[v]["ext"][0] for v in _wanted) + _GAP
-        _need_h = max(_views[v]["ext"][1] for v in _wanted) + _GAP
         _avail_w = _SW - 2 * _M
         _avail_h = _SH - 2 * _M - _TBH - 6.0
-        _fit = min(_avail_w / max(_need_w, 1e-6), _avail_h / max(_need_h, 1e-6))
+        _first = str(${JSON.stringify(String(projection || 'first').toLowerCase())}).lower() != "third"
+
+        def _unit_cells():
+            # Cells at scale 1: the fit is measured against the whole block
+            # (front plus the neighbour below/beside it), not one view — a
+            # single-view estimate let an explicit scale push rows out of frame.
+            _fw, _fh = _views["front"]["ext"] if "front" in _views else (0.0, 0.0)
+            _c = {}
+            for _v in _wanted:
+                _w, _h = _views[_v]["ext"]
+                if _v == "front":
+                    _c[_v] = (0.0, 0.0, _w, _h)
+                elif _v == "top":
+                    _c[_v] = (0.0, (_fh + _GAP) if _first else -(_h + _GAP), _w, _h)
+                else:
+                    _c[_v] = ((_fw + _GAP) if not _first else -(_w + _GAP), 0.0, _w, _h)
+            return _c
+
+        _uc = _unit_cells()
+        _uw = max(c[0] + c[2] for c in _uc.values()) - min(c[0] for c in _uc.values())
+        _uh = max(c[1] + c[3] for c in _uc.values()) - min(c[1] for c in _uc.values())
+        _fit = min(_avail_w / max(_uw, 1e-6), _avail_h / max(_uh, 1e-6))
         _given = float(${Number.isFinite(scale) && Number(scale) > 0 ? Number(scale) : 0})
+        _clipped = False
         if _given > 0:
-            _scale = _given
+            # An explicit scale the sheet cannot hold would silently drop a view
+            # out of frame; take what fits and say so.
+            _scale = min(_given, _fit)
+            _clipped = _given > _fit + 1e-9
         else:
             _scale = 0.0
             for _cand in (2.0, 1.5, 1.0, 0.5, 0.4, 0.25, 0.2, 0.1, 0.05):
@@ -3523,17 +3638,7 @@ else:
             _ex = _views[view]["ext"]
             return (_ex[0] * _scale, _ex[1] * _scale)
 
-        _first = str(${JSON.stringify(String(projection || 'first').toLowerCase())}).lower() != "third"
-        _cells = {}
-        _fw, _fh = _size("front") if "front" in _views else (0.0, 0.0)
-        for _v in _wanted:
-            _w, _h = _size(_v)
-            if _v == "front":
-                _cells[_v] = (0.0, 0.0, _w, _h)
-            elif _v == "top":
-                _cells[_v] = (0.0, (_fh + _GAP) if _first else -(_h + _GAP), _w, _h)
-            else:
-                _cells[_v] = ((_fw + _GAP) if not _first else -(_w + _GAP), 0.0, _w, _h)
+        _cells = {v: (c[0] * _scale, c[1] * _scale, c[2] * _scale, c[3] * _scale) for v, c in _uc.items()}
         _minx = min(c[0] for c in _cells.values()); _miny = min(c[1] for c in _cells.values())
         _maxx = max(c[0] + c[2] for c in _cells.values()); _maxy = max(c[1] + c[3] for c in _cells.values())
         _offx = _M + (_avail_w - (_maxx - _minx)) / 2.0 - _minx
@@ -3614,11 +3719,13 @@ else:
         os.makedirs(os.path.dirname(${JSON.stringify(target)}) or ".", exist_ok=True)
         _write_text(${JSON.stringify(target)}, _svg)
         __out = {"ok": True, "path": ${JSON.stringify(target)}, "bytes": os.path.getsize(${JSON.stringify(target)}),
-                 "sheet_mm": [_SW, _SH], "scale": round(_scale, 4), "views": _wanted, "layout": _layout,
+                 "sheet_mm": [_SW, _SH], "scale": round(_scale, 4), "clipped": _clipped, "views": _wanted, "layout": _layout,
                  "projection": "first" if _first else "third", "dimensions": _dim_list,
                  "directions": {v: list(_views[v]["dir"]) for v in _wanted}}
+    if _clipped:
+        __out["warn"] = "显式 scale=%g 这张图纸放不下，已按 %g 出图；要更大的比例请换大图幅" % (_given, round(_scale, 4))
 `
-      const out = await bridge.run(py, { title: `sheet → ${target}`, publishHint: false })
+      const out = await bridge.run(py, { title: `sheet → ${target}`, publish: false, publishHint: false })
       if (out && out.ok && dxf) {
         const side = target.replace(/\.svg$/i, '.dxf')
         const py2 = `${PRELUDE}
@@ -3639,7 +3746,7 @@ os.makedirs(os.path.dirname(_side) or ".", exist_ok=True)
 TechDraw.writeDXFPage(_page, _side)
 __out = {"ok": True, "path": _side, "bytes": os.path.getsize(_side)}
 `
-        const d = await bridge.run(py2, { title: `sheet dxf → ${side}`, publishHint: false })
+        const d = await bridge.run(py2, { title: `sheet dxf → ${side}`, publish: false, publishHint: false })
         if (d && d.ok) out.dxf = { path: d.path, bytes: d.bytes }
       }
       return out
@@ -3665,16 +3772,21 @@ __out = {"ok": True, "path": _side, "bytes": os.path.getsize(_side)}
       schema: { type: 'object', properties: { ok: { type: 'boolean' }, volume: { type: 'number' }, area: { type: 'number' } } },
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
-    execute: async ({ source, code, model, from, to, density }) => {
-      if (!source && !code && !model) return { ok: false, error: 'pass source (a model file), model (a saved document) or code (FreeCAD Python)' }
-      const src = await srcFrom({ source, code, model })
+    execute: async ({ source, code, model, assembly, from, to, density }) => {
+      if (!source && !code && !model && !assembly) return { ok: false, error: 'pass source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
+      const srcInfo = await srcFrom({ source, code, model, assembly })
+      if (!srcInfo) return { ok: false, error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
+      if (srcInfo.error) return { ok: false, error: srcInfo.error }
+      const src = srcInfo.py
       const pair = Array.isArray(from) && Array.isArray(to) && from.length === 3 && to.length === 3
       const py = `${PRELUDE}
 ${src}
 if not _shapes:
     __out = {"ok": False, "error": "nothing to measure"}
 else:
-    _s = _shapes[0]
+    # Bounds must cover every shape in the input: an assembly arrives as one
+    # shape per instance, and reading only the first reports the wrong extent.
+    _s = _shapes[0] if len(_shapes) == 1 else Part.makeCompound(_shapes)
     _bb = _s.optimalBoundingBox()
     _c = getattr(_s, "CenterOfMass", None) or _bb.Center
     __out = {
@@ -3694,7 +3806,7 @@ else:
         __out["mass_g"] = round(sum(x.Volume for x in _shapes) / 1000.0 * _rho, 3)
 ${pair ? `    __out["distance"] = round((FreeCAD.Vector(${JSON.stringify(from)}) - FreeCAD.Vector(${JSON.stringify(to)})).Length, 3)` : ''}
 `
-      return bridge.run(py, { title: 'measure', publishHint: false })
+      return bridge.run(py, { title: 'measure', publish: false, publishHint: false })
     },
   })
 
@@ -3715,10 +3827,13 @@ ${pair ? `    __out["distance"] = round((FreeCAD.Vector(${JSON.stringify(from)})
       schema: { type: 'object', properties: { ok: { type: 'boolean' }, problems: { type: 'array', items: { type: 'string' } } } },
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
-    execute: async ({ source, code, model, minVolume }) => {
-      if (!source && !code && !model) return { ok: false, error: 'pass source (a model file), model (a saved document) or code (FreeCAD Python)' }
+    execute: async ({ source, code, model, assembly, minVolume }) => {
+      if (!source && !code && !model && !assembly) return { ok: false, error: 'pass source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
       const floor = Number.isFinite(minVolume) ? Number(minVolume) : 0.001
-      const src = await srcFrom({ source, code, model })
+      const srcInfo = await srcFrom({ source, code, model, assembly })
+      if (!srcInfo) return { ok: false, error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
+      if (srcInfo.error) return { ok: false, error: srcInfo.error }
+      const src = srcInfo.py
       // Volume 0 with ShapeType "Solid" is a real failure mode on this kernel
       // (lofting two faces, revolving about an axis perpendicular to the profile),
       // so a file that opens and has faces can still be unprintable. Say it here.
@@ -3768,7 +3883,7 @@ __out = {
     "solids": _items,
 }
 `
-      return bridge.run(py, { title: 'check', publishHint: false })
+      return bridge.run(py, { title: 'check', publish: false, publishHint: false })
     },
   })
 
@@ -3791,11 +3906,14 @@ __out = {
       schema: { type: 'object', properties: { ok: { type: 'boolean' }, unfolded: { type: 'number' }, areaModel: { type: 'number' }, areaFlat: { type: 'number' }, curvedSkipped: { type: 'number' }, target: { type: 'string' } } },
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
-    execute: async ({ source, code, model, target, deflection = 0.25, holes = true }) => {
-      if (!source && !code && !model) return { ok: false, error: 'pass source (a model file), model (a saved document) or code (FreeCAD Python)' }
+    execute: async ({ source, code, model, assembly, target, deflection = 0.25, holes = true }) => {
+      if (!source && !code && !model && !assembly) return { ok: false, error: 'pass source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
       const absTarget = target ? String(target) : ''
       if (absTarget && !(absTarget.startsWith('/') || /^[A-Za-z]:[\\/]/.test(absTarget))) return { ok: false, error: 'target must be an absolute path' }
-      const src = await srcFrom({ source, code, model })
+      const srcInfo = await srcFrom({ source, code, model, assembly })
+      if (!srcInfo) return { ok: false, error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
+      if (srcInfo.error) return { ok: false, error: srcInfo.error }
+      const src = srcInfo.py
       const py = `${PRELUDE}
 ${src}
 _DEFL = float(${Number.isFinite(deflection) ? deflection : 0.25})
@@ -4005,7 +4123,7 @@ for _s in _shapes:
     _out = _r
 __out = _out
 `
-      return bridge.run(py, { title: 'unfold', publishHint: false })
+      return bridge.run(py, { title: 'unfold', publish: false, publishHint: false })
     },
   })
 
@@ -4030,15 +4148,18 @@ __out = _out
       schema: { type: 'object', properties: { ok: { type: 'boolean' }, facets: { type: 'number' }, points: { type: 'number' }, bytes: { type: 'number' } } },
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
-    execute: async ({ source, code, model, target, deflection, angular, targetSize, fillHoles, repair }) => {
-      if (!source && !code && !model) return { ok: false, error: 'pass source (a model file), model (a saved document) or code (FreeCAD Python)' }
+    execute: async ({ source, code, model, assembly, target, deflection, angular, targetSize, fillHoles, repair }) => {
+      if (!source && !code && !model && !assembly) return { ok: false, error: 'pass source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
       if (!target) return { ok: false, error: 'target 是必填的：STL 写到哪里' }
       const defl = Number.isFinite(deflection) ? Number(deflection) : 0.2
       const ang = Number.isFinite(angular) ? Number(angular) : 0.5
       const size = Number.isInteger(targetSize) && targetSize > 0 ? targetSize : 0
       const hole = Number.isFinite(fillHoles) ? Math.max(0, Math.round(Number(fillHoles))) : 0
       const doRepair = repair !== false
-      const src = await srcFrom({ source, code, model })
+      const srcInfo = await srcFrom({ source, code, model, assembly })
+      if (!srcInfo) return { ok: false, error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
+      if (srcInfo.error) return { ok: false, error: srcInfo.error }
+      const src = srcInfo.py
       // Meshing is a different pipeline from the BRep checks: a shape can be a
       // valid solid and still mesh into duplicated points / flipped normals.
       const py = `${PRELUDE}
@@ -4081,7 +4202,7 @@ else:
         "bbox": [round(_bb.XLength, 2), round(_bb.YLength, 2), round(_bb.ZLength, 2)],
     }
 `
-      return bridge.run(py, { title: 'mesh', publishHint: false })
+      return bridge.run(py, { title: 'mesh', publish: false, publishHint: false })
     },
   })
 
@@ -4104,11 +4225,14 @@ else:
       schema: { type: 'object', properties: { ok: { type: 'boolean' }, loops: { type: 'number' }, area: { type: 'number' }, perimeter: { type: 'number' }, rings: { type: 'array', description: 'Per-loop area/perimeter/centre and whether it is a hole' } } },
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
-    execute: async ({ source, code, model, axis = 'Z', at = 0, target }) => {
-      if (!source && !code && !model) return { ok: false, error: 'pass source (a model file), model (a saved document) or code (FreeCAD Python)' }
+    execute: async ({ source, code, model, assembly, axis = 'Z', at = 0, target }) => {
+      if (!source && !code && !model && !assembly) return { ok: false, error: 'pass source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
       const absTarget = target ? String(target) : ''
       if (absTarget && !(absTarget.startsWith('/') || /^[A-Za-z]:[\\/]/.test(absTarget))) return { ok: false, error: 'target must be an absolute path' }
-      const src = await srcFrom({ source, code, model })
+      const srcInfo = await srcFrom({ source, code, model, assembly })
+      if (!srcInfo) return { ok: false, error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
+      if (srcInfo.error) return { ok: false, error: srcInfo.error }
+      const src = srcInfo.py
       const py = `${PRELUDE}
 ${src}
 _AX = ${JSON.stringify(String(axis || 'Z').toUpperCase())}
@@ -4214,7 +4338,7 @@ else:
         importDXF.export([Part.makeCompound(_wl)], _dxf)
         __out["dxf"] = _dxf
 `
-      return bridge.run(py, { title: 'section', publishHint: false })
+      return bridge.run(py, { title: 'section', publish: false, publishHint: false })
     },
   })
 
@@ -4239,14 +4363,15 @@ else:
         export: { type: 'string', description: 'Optional .step/.stp path to also write the result.' },
         sketches: { type: 'object', description: 'Sketches by name: {S1:{geometry:[{id,type,...}],constraints:[{id,type,...}]}}. A feature extrudes one with {kind:"extrude",sketch:"S1"}.' },
       },
-      required: ['ops'],
+              assembly: { type: 'string', description: 'An assembly id (asm-3) or its unique title: its instances are placed with the solved joint/mate pose, so export/drawing/measure see what the panel shows instead of a hand-copied compound.' },
+required: ['ops'],
       additionalProperties: false,
     },
     output: {
       schema: { type: 'object', properties: { ok: { type: 'boolean' }, sceneId: { type: 'string' }, volume: { type: 'number' }, features: { type: 'number' } } },
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
-    execute: async ({ ops, title, sketches, export: exportPath }) => {
+    execute: async ({ ops, title, sketches, export: exportPath, assembly}) => {
       if (!Array.isArray(ops) || !ops.length) return { ok: false, error: 'ops 不能为空：至少给一个图元' }
       const unknown = ops.find((op) => !op || !FEATURE_KINDS.includes(op.kind))
       if (unknown) return { ok: false, error: `不支持的特征：${unknown?.kind ?? '(空)'}（可用 ${FEATURE_KINDS.join(' / ')}）` }
@@ -4453,6 +4578,14 @@ else:
         explode: 0,
         joints: record.joints.map((j) => ({ id: j.id, instance: j.instance, type: j.type, value: round6(j.value), min: round6(j.min), max: round6(j.max) })),
       }
+      // persist() only rewrites state.json; the scene file was written at publish
+      // time, when assembly was still null. Without this write a panel reload (or
+      // another session) opens the scene with no joints and no title.
+      try {
+        const packedScene = await bridge.packScene(out.sceneId, scene)
+        await writeFile(join(FreeCadBridge.dataDir, 'scenes', `${out.sceneId}.json`), JSON.stringify(packedScene), 'utf8')
+        if (bridge.latest && bridge.latest.id === out.sceneId) bridge.latest.scene = packedScene
+      } catch {}
       await bridge.persist()
       out.assembly = record.id
       out.joints = record.joints.length
@@ -5431,6 +5564,13 @@ except Exception:
     // run() returns volume/bounds but not triangle count, so read it back from
     // the row that was just published (a null here forced the panel to guess).
     const sceneId = out.sceneId ?? ''
+    // A script model can only report through __out and print(); rebuild used to
+    // drop both, so `doc update` answered with nothing but errors: [].
+    const reported = { ...out }
+    for (const k of ['ok', 'sceneId', 'published', 'volume', 'bounds', 'triangles', 'faces', 'errors',
+      'executed', 'cached', 'computed', 'stderr', 'hint', 'title', 'measure', 'interference',
+      'instances', 'parts', 'bytes', 'exported', 'files', 'stl', 'warn', 'stdout']) delete reported[k]
+    const printed = typeof out.stdout === 'string' && out.stdout ? out.stdout : null
     const row = sceneId ? bridge.history.find((h) => h.id === sceneId) : null
     doc.stats = {
       volume: out.volume ?? null,
@@ -5471,6 +5611,8 @@ except Exception:
       faces: doc.stats.faces ?? null,
       sceneId: doc.stats.sceneId,
       published: Boolean(doc.stats.sceneId),
+      ...(printed ? { stdout: printed } : {}),
+      ...(Object.keys(reported).length ? { out: reported } : {}),
       updatedAt: doc.updatedAt,
     }
   }

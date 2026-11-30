@@ -394,3 +394,27 @@ MIT
 - 覆盖方式：插件配置 `dataDir`，或环境变量 `CAD_STUDIO_DATA_DIR`；
 - 首次启动若新目录还没有 `state.json`、而旧的 `tmpdir()/dsh-cad-studio` 还在，会自动整份搬过来（已有的新目录永远优先，不会被覆盖）；
 - 场景丢了也不算数据丢失：模型文档在，逐个 `cad_studio_doc { action: "update", name }` 就能重建并重新发布。
+
+## 装配直接进导出 / 检查 / 测量 / 出图（0.43.0）
+
+以前 `cad_studio_export / check / measure / drawing / sheet` 的 `model=` 只认 `<modelsDir>` 下的**模型文档**，装配只能靠调用方把 `cad_studio_deps` 里的实例位姿手抄成 compound 的 Python（抄错一个 `y` 就是一张看着正常、尺寸全错的图）。
+
+现在这几个工具都接受：
+
+```json
+{ "assembly": "asm-3", "target": "/work/缸体.step" }
+```
+
+- `assembly` 可以是 `asm-N`，也可以是**唯一的标题**；`model:` 传 `asm-N` 或唯一标题也会解析到装配；
+- 位姿用的是面板上正在显示的**求解后**位姿（关节、mate 都算进去），不是基础摆放；`cad_studio_drive` 之后再导出，得到的也是驱动后的位置；
+- 返回里带 `assembly / instances / parts`，一眼能看出这份几何来自哪个装配、几个实例。
+- 0.24 之前建的装配没有来源文件记录，会直接报错并给出 `cad_studio_deps {action:"rebuild", …}` 的补记方法，而不是导出一份错的。
+
+`cad_studio_export` 另加 `check: ["<刚写的文件>"]`：写完再读回来，逐项报 `exists / bytes / solids / faces / shells / volume / valid`。「写成功」与「文件能打开且是有效实体」不再混为一谈。
+
+同一版里几处小修：
+
+- `cad_studio_sheet` 显式给 `scale` 时按**整块三视图**算能不能放下；放不下就降到可容纳的比例并返回 `clipped: true` + `warn`（以前只按单个视图估，俯视图会被挤出图框、压到标题栏上）；
+- 装配场景落盘时把 `assembly` 元数据一起写回场景文件，重载面板不会再丢关节和标题；
+- `measure / check / drawing / sheet / unfold / mesh / section / export` 默认不再往模型列表里塞一行（探针不再变成「场景」）；
+- `cad_studio_doc` 的脚本模型：`print()` 的内容回到 `stdout`，`__out` 里的自定义字段回到 `out`，`triangles` 随重建刷新 —— 以前脚本唯一的诊断通道被丢掉了，只剩 `errors: []`。
