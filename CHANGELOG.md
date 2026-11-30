@@ -1,0 +1,60 @@
+# 更新日志
+
+只记「用户能感觉到」的变化。每条后面括号里是它关掉的 issue / PR。
+
+## 0.43.3
+
+- `package.json` 补 `engines`（`dsh >= 0.2.2-rc.3 < 0.3.0`、`node >= 20`）：以前没声明，装到太老的 DSH 上不会报错、只会莫名不工作。
+- README 的工具数从 19 改成 28（漏更新，实际注册 28 个）；加本文件与 Releases 的入口。
+
+## 0.43.2
+
+- 面板改的外观（颜色、透明度、显隐、线框）真的存住了：面板发的是紧凑键 `{v,o,a,w}`，宿主只认长键，于是每次保存都被归一成空 look 再写回 —— 存一次抹一次；另外 700 ms 防抖在关抽屉时没有 flush，拖完立刻关那次请求直接丢。现在宿主两种拼写都收（长键优先），面板改发长键并在卸载 / `pagehide` / `visibilitychange` 时 flush。（#11 / #12）
+
+## 0.43.1
+
+- 原地重建装配接受新的 `instances`（之前被旧记录的 ghost 求解覆盖，新实例被静默丢掉），被丢掉的关节/mate 会在 `warn` 里点名。（#7 / #10）
+- `cad_studio_deps` 报每条装配的 `totalVolume`、每个来源文件的 `partVolume`；`relink` / `rebuild` 回 `volumeBefore/volumeAfter/volumeDelta`。（#8 / #10）
+
+## 0.43.0
+
+- `export` / `check` / `measure` / `drawing` / `sheet` / `unfold` / `mesh` / `section` 接受 `assembly=`（`asm-N` 或唯一标题），按**求解后**的关节/mate 位姿出几何，不用再手抄 compound 位姿。（#6 / #9）
+- `export` 增 `check: [path]` 回读校验；只读工具默认 `publish:false`，不再污染场景列表；文档脚本回传 `stdout` 与自定义 `out`；`triangles` 随参数刷新；`sheet` 显式 `scale` 放不下时按能放下的比例出图并回 `clipped`/`warn`。（#5 / #9）
+
+## 0.42.0
+
+- 配色三态「原色 / 朴素 / 鲜艳」：显式选朴素或鲜艳时优先于 STEP 文件自带颜色（之前装配体里带文件色的零件永远不会跟着变）。
+
+## 0.41.2
+
+- Windows 支持补齐到可验证：`searchDirs` 扫 `FreeCAD*` 版本化目录与 `%LOCALAPPDATA%\Programs`，`winget`（含 `source update` 与 `--source winget`）/`choco` 安装，`taskkill /T` 超时清理，`windowsHide`。
+- 测试夹具去掉 POSIX 假设（会话路径、worker 路径、临时目录、`freecadcmd.exe` 匹配），Windows 11 + FreeCAD 1.1.4 上 408 条全绿。
+
+## 0.41.1
+
+- 删场景连 `.dcs` 一起清；别的进程删掉的场景不会被下一次发布写回。
+
+## 0.41.0
+
+- 默认数据目录从 `tmpdir()` 改到 `~/.dsh/cad-studio`（容器重建不再连带丢掉场景、颜色、撤销栈、BREP 缓存）；首次启动会自动迁移旧目录；`CAD_STUDIO_DATA_DIR` 或配置里的 `dataDir` 可覆盖。
+
+## 0.40.0
+
+- 装配的 `measure` / `interference` 按驱动后的位姿算（之前吃原始摆放，且会把面板位姿打回驱动前）；`drive` 回实例位姿；`assembly:"new"` 不再把标题存成字面量 `new`；原地重建不需要重发 `parts`/`instances`。（#3）
+
+## 0.39.0
+
+- `cad_studio_setup {action:"install"}` 改成后台任务，不再把 dsh 主线程占死十几分钟；新增 `action:"status"` 看进度与尾部日志。（#2）
+- Windows 上按用户安装的 FreeCAD（`%LOCALAPPDATA%\Programs\FreeCAD*`）也能被找到。（#2）
+
+## 0.38.0
+
+- `measure` / `check` / `section` / `unfold` / `drawing` 都接受 `model=`；`drive` 回实例的平移与旋转。
+
+## 0.37.0
+
+- issue #1 的 7 条缺陷：文本产物统一 UTF-8（中文 Windows 不再乱码）、`sheet` 的圆弧不再被拆成折线、`drawing` 视图不再被裁/转 90°/上下镜像、bounds 改用 `optimalBoundingBox()`、`section` 的内孔面积取负并逐环回报、`mesh.fillHoles` 改按边数合并洞。（#1）
+
+## 0.36.0
+
+- Windows 支持：发现 `freecadcmd.exe`（`Program Files` 下带版本号的目录、`%LOCALAPPDATA%`、PATH），`winget` / `choco` 一键安装，`node test\win-probe.mjs` 自检。
