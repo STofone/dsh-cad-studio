@@ -127,7 +127,7 @@ npm 包：<https://www.npmjs.com/package/dsh-cad-studio>（`dsh plugin` / DSH �
 
 ![多页签](https://raw.githubusercontent.com/STofone/dsh-cad-studio/main/docs/tabs.png)
 
-图标条（4× 放大）：立方体=零件、台阶=特征、滑杆=选中项、环形箭头=运动、相机=视图、文件夹=模型、ⓘ=信息。
+图标条（4× 放大）各按钮的含义：立方体=零件、台阶=特征、滑杆=选中项、环形箭头=运动、相机=视图、文件夹=模型、ⓘ=信息；尾部的表盘箭头是**操作历史**（0.27 起，把每一步外观改动列成一行，可点回任意一步）。
 
 <img src="https://raw.githubusercontent.com/STofone/dsh-cad-studio/main/docs/rail.png" width="58" alt="图标条">
 
