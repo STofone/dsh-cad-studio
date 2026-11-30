@@ -820,15 +820,26 @@ function normalizeLook(raw) {
   const isBool = (v) => typeof v === 'boolean'
   const isHex = (v) => typeof v === 'string' && LOOK_HEX.test(v)
   const isNum = (v) => Number.isFinite(Number(v))
-  const ov = src.overrides && typeof src.overrides === 'object' ? src.overrides : {}
+  // Two spellings exist in the wild: the canonical long names, and the panel's
+  // compact snapshot keys ({v,o,a,w}) which the 0.42 panel posted verbatim. The
+  // long names win when both are present; accepting the short ones keeps looks
+  // saved by an older panel readable instead of silently dropping the whole
+  // save (0.43.2: a compact-only payload used to normalize to an empty look,
+  // so every opacity/colour edit was wiped on the next open).
+  const alias = (long, short) => {
+    const value = long !== undefined ? long : short
+    return value && typeof value === 'object' ? value : {}
+  }
+  const ovRaw = alias(src.overrides, src.o)
+  const ov = { inst: alias(ovRaw.inst, null), part: alias(ovRaw.part, null) }
   return {
-    visibility: pick(src.visibility, isBool, (v) => v),
+    visibility: pick(alias(src.visibility, src.v), isBool, (v) => v),
     overrides: {
       inst: pick(ov.inst, isHex, (v) => v.toLowerCase()),
       part: pick(ov.part, isHex, (v) => v.toLowerCase()),
     },
-    opacities: pick(src.opacities, isNum, (v) => Math.min(1, Math.max(0, Number(v)))),
-    wireframes: pick(src.wireframes, isBool, (v) => v),
+    opacities: pick(alias(src.opacities, src.a), isNum, (v) => Math.min(1, Math.max(0, Number(v)))),
+    wireframes: pick(alias(src.wireframes, src.w), isBool, (v) => v),
   }
 }
 

@@ -1495,6 +1495,26 @@ endsolid t
   ok('appearance: 重新发布同一模型仍带着外观', scene2.appearance && scene2.appearance.wireframes.base === true, JSON.stringify(scene2.appearance))
   const empty = await hit('/cad-studio/appearance', '127.0.0.1:3180', { look: {} })
   ok('appearance: 缺 docKey 被拒', empty.status === 400, String(empty.status))
+  // 0.43.2: the panel used to post its compact snapshot keys ({v,o,a,w}). The
+  // host must accept both spellings — a compact-only payload used to normalize
+  // to an empty look, so every opacity/colour edit was wiped on the next open.
+  const compact = await hit('/cad-studio/appearance', '127.0.0.1:3180', {
+    docKey,
+    look: { v: { base: false }, o: { inst: { base: '#00AAFF' } }, a: { base: 0.3 }, w: { base: true } },
+  })
+  const compactSaved = JSON.parse(compact.body)
+  ok('appearance: 紧凑键 {v,o,a,w} 与长键等价',
+    compact.status === 200
+    && compactSaved.appearance.visibility.base === false
+    && compactSaved.appearance.overrides.inst.base === '#00aaff'
+    && compactSaved.appearance.opacities.base === 0.3
+    && compactSaved.appearance.wireframes.base === true,
+    JSON.stringify(compactSaved.appearance))
+  const afterCompact = await loadSceneGeom(asm.sceneId)
+  ok('appearance: 紧凑键写进去后场景里读得回同一份',
+    Boolean(afterCompact.appearance) && afterCompact.appearance.opacities.base === 0.3
+    && afterCompact.appearance.overrides.inst.base === '#00aaff',
+    JSON.stringify(afterCompact.appearance))
 }
 
 // ---- 7m. dependencies: list the source files, relink a moved one ---------
