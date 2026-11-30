@@ -95,6 +95,7 @@ ok('run volume 6000', near(box.volume, 6000, 0.5), String(box.volume))
 ok('run publishes scene-1', box.sceneId === 'scene-1', String(box.sceneId))
 ok('run has no stderr leak', !('stderr' in box) || typeof box.stderr === 'string')
 
+
 // ---- 3. run: boolean cut (the exact number verified earlier) ------------
 const cut = await call('cad_studio_run', {
   code: [
@@ -2368,6 +2369,19 @@ endsolid t
 
 // ---- 9. teardown --------------------------------------------------------
 for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [dispose warn]', e.message) } }
+// The persisted pointer must carry the same fields as a history row. It used
+// to be a trimmed {id,title,at}, so `latest.docKey` was undefined and the panel
+// could not find the saved look for the scene it was showing (issue #15).
+{
+  const st = JSON.parse(readFileSync(join(TMPROOT, 'data', 'state.json'), 'utf8'))
+  const lat = st.latest || {}
+  const row = (st.history || []).find((r) => r.id === lat.id) || {}
+  ok('pointer keeps docKey', typeof lat.docKey === 'string' && lat.docKey.length > 0, JSON.stringify(lat))
+  ok('pointer keeps parts/instances counts', Number.isFinite(lat.parts) && Number.isFinite(lat.instances), JSON.stringify(lat))
+  ok('pointer keeps volume', row.volume === lat.volume, `${lat.volume} vs ${row.volume}`)
+  ok('pointer matches its history row', row.docKey === lat.docKey && row.parts === lat.parts, `${lat.docKey}/${lat.parts} vs ${row.docKey}/${row.parts}`)
+}
+
 ok('all tools unregistered on dispose', tools.size === 0, [...tools.keys()].join(','))
 
 console.log(`\n${fail.length === 0 ? 'ALL PASS' : 'FAILURES'}  ${pass} passed, ${fail.length} failed`)

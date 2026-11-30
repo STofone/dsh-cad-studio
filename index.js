@@ -1152,9 +1152,19 @@ class FreeCadBridge {
     if (latest && latest.scene && typeof latest.scene === 'object') {
       await writeFile(join(dir, 'scenes', `${latest.id}.json`), JSON.stringify(latest.scene), 'utf8')
     }
+    // The pointer has to carry the same fields as a history row. It used to be
+    // a trimmed {id,title,at}, and every consumer that read `latest.docKey`
+    // (the panel's appearance lookup, the tree counts) silently got undefined —
+    // which is why hand-picked colours looked like they were never saved.
+    const latestRow = latest ? this.history.find((row) => row.id === latest.id) ?? null : null
+    const latestPointer = latestRow
+      ? { ...latestRow, scene: undefined }
+      : latest
+        ? { id: latest.id, title: latest.title, at: latest.at }
+        : null
     const pointer = {
       runtime: { ...this.status(), version: this.kernelVersion || '' },
-      latest: latest ? { id: latest.id, title: latest.title, at: latest.at } : null,
+      latest: latestPointer,
       // Newest first, trimmed: the panel's model switcher reads this list.
       history: this.history.slice(0, 30),
       // Joints/explode are UI state: the panel needs them without asking a tool.
@@ -1301,7 +1311,10 @@ class FreeCadBridge {
     }
     this.touched.add(id)
     this.history = [stats, ...this.history.filter((h) => h.id !== id)].slice(0, 30)
-    this.latest = { id, title, at: stats.at, scene: packed }
+    // Keep the whole stats row on the pointer: persist() falls back to it when
+    // the history push has not landed yet, and trimming it here is what left
+    // `latest.docKey` undefined for the panel (issue #15).
+    this.latest = { ...stats, scene: packed }
     // Persist so a restarted process (and any stale route closure left by a
     // hot reload) still serves the newest scene.
     await this.persist()
