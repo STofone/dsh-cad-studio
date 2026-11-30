@@ -1897,23 +1897,50 @@ const FILE_EXTS = ['step', 'stp', 'iges', 'igs', 'brep', 'stl']
       // colours. Debounced because dragging an opacity slider fires per pixel.
       const lookSaveTimer = useRef(null)
       const lookSaveRef = useRef('')
+      const lookPendingRef = useRef(null)
+      const postLook = (entry) => {
+        if (!entry) return
+        lookPendingRef.current = null
+        try {
+          fetch('/cad-studio/appearance', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            // Canonical field names: the host validates this payload, and the
+            // panel's internal snapshot keys (v/o/a/w) meant every save was
+            // dropped on the floor — colours and opacity looked unsaved.
+            body: JSON.stringify({ docKey: entry.key, look: entry.look }),
+          }).catch(() => {})
+        } catch (err) { /* a failed save must not break the panel */ }
+      }
       useEffect(() => {
         const key = (payload && (payload.docKey || (payload.assembly && payload.assembly.id ? `asm:${payload.assembly.id}` : ''))) || ''
         if (!key) return
-        const snap = lookSnap
+        const look = { visibility, overrides, opacities, wireframes }
+        const snap = JSON.stringify(look)
         if (snap === lookSaveRef.current) return
+        lookPendingRef.current = { key, look, snap }
         if (lookSaveTimer.current) clearTimeout(lookSaveTimer.current)
         lookSaveTimer.current = setTimeout(() => {
+          const entry = lookPendingRef.current
+          lookSaveTimer.current = null
+          if (!entry || entry.snap !== snap) return
           lookSaveRef.current = snap
-          try {
-            fetch('/cad-studio/appearance', {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ docKey: key, look: JSON.parse(snap) }),
-            }).catch(() => {})
-          } catch (err) { /* a failed save must not break the panel */ }
+          postLook(entry)
         }, 700)
       }, [lookSnap, payload])
+      // Closing the drawer, switching tabs or leaving the page must not swallow
+      // the last edit: the 700 ms debounce used to lose it whenever the panel
+      // unmounted straight after a drag.
+      useEffect(() => () => { if (lookPendingRef.current) postLook(lookPendingRef.current) }, [])
+      useEffect(() => {
+        const flush = () => { if (lookPendingRef.current) postLook(lookPendingRef.current) }
+        window.addEventListener('pagehide', flush)
+        document.addEventListener('visibilitychange', flush)
+        return () => {
+          window.removeEventListener('pagehide', flush)
+          document.removeEventListener('visibilitychange', flush)
+        }
+      }, [])
 
       useEffect(() => {
         const onKey = (event) => {
