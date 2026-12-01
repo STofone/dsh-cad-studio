@@ -2367,6 +2367,47 @@ endsolid t
   ok('issue7: dropped constraint is reported', shrunk.ok === true && String(shrunk.warn ?? '').includes('关节'), String(shrunk.warn ?? '(no warn)'))
 }
 
+// ---- 8l. an old pointer must heal on read (issue #15) -------------------
+// ≤0.43.3 persisted `latest` as {id,title,at} while the panel resolves the
+// saved look and the change ledger from docKey. Reading such a state.json must
+// back-fill the fields from the history row; the file itself is left alone and
+// rewritten correctly on the next publish.
+{
+  const name = 'issue15_heal'
+  try { await call('cad_studio_doc', { action: 'delete', name }) } catch {}
+  // Pin the workspace so this case never writes into a real models directory.
+  const ws15 = join(TMPROOT, 'ws15')
+  mkdirSync(ws15, { recursive: true })
+  const made = await call('cad_studio_doc', {
+    action: 'create',
+    name,
+    script: 'scene = Part.makeBox(P["w"], P["h"], P["d"])',
+    params: { w: 40, h: 30, d: 20 },
+  }, { agent: { session: { header: { cwd: ws15 } } } })
+  ok('issue15: doc publishes into the session workspace', made.ok === true && made.published === true && samePath(made.dir, join(ws15, 'cad-models')), JSON.stringify(made).slice(0, 160))
+
+  const file = join(DATA_DIR, 'state.json')
+  const before = JSON.parse(readFileSync(file, 'utf8'))
+  const row = (before.history || []).find((r) => r.id === (before.latest || {}).id) || {}
+  ok('issue15: stored pointer is a full row', String(row.docKey || '').startsWith('model:') && Number.isFinite(row.volume), JSON.stringify(row).slice(0, 160))
+
+  // Simulate the shape ≤0.43.3 wrote.
+  before.latest = { id: before.latest.id, title: before.latest.title, at: before.latest.at }
+  writeFileSync(file, JSON.stringify(before, null, 2))
+
+  const state = JSON.parse((await hit('/cad-studio/state')).body)
+  ok('issue15: /state heals an old pointer', Boolean(state.latest) && state.latest.docKey === row.docKey, JSON.stringify(state.latest))
+  ok('issue15: /state keeps volume after healing', state.latest && Number.isFinite(state.latest.volume), JSON.stringify(state.latest))
+  const scenes = JSON.parse((await hit('/cad-studio/scenes')).body)
+  ok('issue15: /scenes heals the same pointer', Boolean(scenes.latest) && scenes.latest.docKey === row.docKey, JSON.stringify(scenes.latest))
+
+  // Delete + undo must carry the whole row back, not a trimmed pointer.
+  const drop = await call('cad_studio_scene', { action: 'delete', id: before.latest.id })
+  const back = await call('cad_studio_undo', { scope: 'scene' })
+  const after = JSON.parse((await hit('/cad-studio/state')).body)
+  ok('issue15: undo restores the row fields', drop.ok === true && Boolean(after.latest) && after.latest.docKey === row.docKey, `${JSON.stringify(drop).slice(0, 80)} / ${JSON.stringify(after.latest)}`)
+}
+
 // ---- 9. teardown --------------------------------------------------------
 for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [dispose warn]', e.message) } }
 // The persisted pointer must carry the same fields as a history row. It used

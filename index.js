@@ -1139,12 +1139,12 @@ class FreeCadBridge {
       .sort((a, b) => String(b.at ?? '').localeCompare(String(a.at ?? '')))
       .slice(0, 30)
     if (!this.latest) {
-      const seed = merged.get(prevLatest?.id) ?? this.history[prevLatest?.id ? 0 : 0] ?? null
-      if (seed) this.latest = { id: seed.id, title: seed.title, at: seed.at, scene: this.scenes.get(seed.id) ?? null }
+      const seed = merged.get(prevLatest?.id) ?? this.history[0] ?? null
+      if (seed) this.latest = { ...seed, scene: this.scenes.get(seed.id) ?? null }
     }
     if (this.latest && !merged.has(this.latest.id)) {
       const next = this.history[0]
-      this.latest = next ? { id: next.id, title: next.title, at: next.at, scene: this.scenes.get(next.id) ?? null } : null
+      this.latest = next ? { ...next, scene: this.scenes.get(next.id) ?? null } : null
     }
     const latest = this.latest
     // A row restored from the pointer has no geometry in memory: writing it
@@ -1233,6 +1233,10 @@ class FreeCadBridge {
       const merged = [...this.history, ...disk.filter((h) => !seen.has(h.id))]
       merged.sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')))
       this.history = merged.slice(0, 30)
+      if (!this.latest) {
+        const seedRow = (pointer.latest && merged.get(pointer.latest.id)) || this.history[0] || null
+        if (seedRow) this.latest = { ...seedRow, scene: this.scenes.get(seedRow.id) ?? null }
+      }
     } catch {}
   }
 
@@ -1427,7 +1431,7 @@ class FreeCadBridge {
           this.droppedScenes.delete(key)
           this.history = [snapshot, ...this.history.filter((h) => h.id !== key)]
           if (bytes) await writeFile(join(FreeCadBridge.dataDir, 'scenes', `${key}.json`), bytes)
-          this.latest = { id: snapshot.id, title: snapshot.title, at: snapshot.at, scene: this.scenes.get(key) ?? null }
+          this.latest = { ...snapshot, scene: this.scenes.get(key) ?? null }
           await this.persist()
           return { scene: key }
         },
@@ -1447,7 +1451,7 @@ class FreeCadBridge {
     // nothing (it renders an empty viewport and looks like the tool broke).
     if (!this.latest || this.latest.id === key) {
       const next = this.history[0]
-      this.latest = next ? { id: next.id, title: next.title, at: next.at, scene: this.scenes.get(next.id) ?? null } : null
+      this.latest = next ? { ...next, scene: this.scenes.get(next.id) ?? null } : null
     }
     await this.persist()
     return { ok: true, removed: key, scenes: this.history.length, latest: this.latest ? this.latest.id : '' }
@@ -5243,6 +5247,18 @@ required: ['ops'],
   /* ------------------------------------------------------------------ */
 
   /** Spoken in the reader's language: a person reads 面板, the agent 会话. */
+  // The persisted pointer carried only {id,title,at} for a long time while the
+  // panel resolves appearance, the change ledger and the deps list from docKey.
+  // Whenever a pointer leaves this module (route or memory), back-fill it from
+  // the matching history row so an old state.json heals on read.
+  function pointerRow(parsed, id) {
+    const rows = Array.isArray(parsed?.history) ? parsed.history : []
+    const wanted = id || parsed?.latest?.id
+    const row = rows.find((r) => r && r.id === wanted)
+    if (row) return { ...row }
+    return parsed?.latest ?? null
+  }
+
   const CHANGE_BY = { agent: '会话', panel: '面板', external: '外部' }
 
   /** Append one row and bump the revision; callers write the file after this. */
@@ -6592,7 +6608,7 @@ __out = {"ok": True, "exported": ${JSON.stringify(target)}, "volume": round(scen
           const setup = setupStatus(bridge, { withVersion: false })
           const diag = diagnose(bridge, resolved)
           diag.checks = diag.checks.map((c) => (c.id === 'kernel' ? { ...c, detail: runtime.available ? [runtime.binary, runtime.version].filter(Boolean).join(' · ') : c.detail } : c))
-          return send(200, JSON.stringify({ runtime, setup, diag, config: { autoOpen: resolved.autoOpen }, latest: parsed.latest ?? null, lastSession: parsed.lastSession ?? '', assemblies: parsed.assemblies ?? [], running: bridge.running || 0, runningSession: bridge.runningSession || '' }))
+          return send(200, JSON.stringify({ runtime, setup, diag, config: { autoOpen: resolved.autoOpen }, latest: pointerRow(parsed), lastSession: parsed.lastSession ?? '', assemblies: parsed.assemblies ?? [], running: bridge.running || 0, runningSession: bridge.runningSession || '' }))
         } catch {
           const setup = setupStatus(bridge, { withVersion: false })
           const diag = diagnose(bridge, resolved)
@@ -6707,7 +6723,7 @@ __out = {"ok": True, "exported": ${JSON.stringify(target)}, "volume": round(scen
           const parsed = JSON.parse(await readFile(join(dir, 'state.json'), 'utf8'))
           // `scenes` is the model list (kept for older panels); `history` is the
           // same array under the name the file uses. Counts live in `runtime`.
-          return send(200, JSON.stringify({ latest: parsed.latest ?? null, scenes: parsed.history ?? [], history: parsed.history ?? [] }))
+          return send(200, JSON.stringify({ latest: pointerRow(parsed), scenes: parsed.history ?? [], history: parsed.history ?? [] }))
         } catch {
           return send(200, JSON.stringify({ latest: null, scenes: [] }))
         }
