@@ -848,6 +848,25 @@ function normalizeLook(raw) {
  * per instance. Shared by `cad_studio_assembly` and by a relink, which re-runs
  * it against a corrected path so the model keeps its identity.
  */
+/**
+ * User scripts (kind: "script") are executed through exec(compile(src)) rather
+ * than pasted into the job file, for one reason: a failure then reports a real
+ * traceback whose line numbers are the user's own line numbers, and the JS side
+ * can add the offending source line. base64 keeps any quoting in the script from
+ * breaking the wrapper.
+ */
+function scriptBody(src) {
+  const b64 = Buffer.from(String(src ?? ''), 'utf8').toString('base64')
+  return `import base64 as _b64
+_src = _b64.b64decode(${JSON.stringify(b64)}).decode("utf-8")
+try:
+    exec(compile(_src, "<script>", "exec"), globals())
+except Exception as _e:
+    import traceback as _tb
+    __out = {"ok": False, "error": "%s: %s" % (type(_e).__name__, _e), "traceback": _tb.format_exc()}
+`
+}
+
 function assemblyScript(parts, instances, target, measure, interference) {
   return `${PRELUDE}
 ` + `
@@ -855,7 +874,7 @@ import os
 _PART_FILES = ${JSON.stringify(parts.map((p) => (p.color ? { name: p.name, path: p.path, color: p.color } : { name: p.name, path: p.path })))}
 _INSTS = ${JSON.stringify(instances.map((i) => (i.m
     ? { name: i.name, part: i.part, m: i.m }
-    : { name: i.name, part: i.part, at: i.at ?? [0, 0, 0], rot: i.rot ?? [0, 0, 0] })))}
+    : { name: i.name, part: i.part, at: i.at ?? [0, 0, 0], rot: i.rot ?? [0, 0, 0], ...(i.pivot ? { pivot: i.pivot } : {}) })))}
 _TARGET = ${target ? JSON.stringify(target) : 'None'}
 
 _shapes = {}
@@ -896,11 +915,30 @@ for _i in _INSTS:
         _az = _R.multVec(FreeCAD.Vector(0, 0, 1))
         _rot = [_ax.x, _ay.x, _az.x, _ax.y, _ay.y, _az.y, _ax.z, _ay.z, _az.z]
         _tr = [float(c) for c in _i["at"]]
-        _pl = FreeCAD.Placement(FreeCAD.Vector(*_i["at"]), _R)
-    _instances.append({"name": _i["name"], "part": _i["part"], "rot": _rot, "translate": _tr})
+        # rot spins the part about its own origin (p' = R.p + at), which is not
+        # what most people mean by "rotate this instance". The pivot field moves the
+        # centre of rotation: p' = R.(p - P) + at = R.p + (at - R.P).
+        _pv = _i.get("pivot")
+        if _pv:
+            if isinstance(_pv, str):
+                if _pv != "center":
+                    raise RuntimeError("pivot 只接受 'center' 或 [x, y, z]；世界原点旋转没有明确含义，要么用默认的 origin，要么给显式的点")
+                _pb = _shapes[_i["part"]].BoundBox
+                _px, _py, _pz = _pb.Center.x, _pb.Center.y, _pb.Center.z
+            else:
+                _px, _py, _pz = float(_pv[0]), float(_pv[1]), float(_pv[2])
+            _rpx = _rot[0] * _px + _rot[1] * _py + _rot[2] * _pz
+            _rpy = _rot[3] * _px + _rot[4] * _py + _rot[5] * _pz
+            _rpz = _rot[6] * _px + _rot[7] * _py + _rot[8] * _pz
+            _tr = [_tr[0] - _rpx, _tr[1] - _rpy, _tr[2] - _rpz]
+        _pl = FreeCAD.Placement(FreeCAD.Vector(*_tr), _R)
     _copy = _shapes[_i["part"]].copy()
     _copy.Placement = _pl
     _placed.append(_copy)
+    _bb0 = _copy.BoundBox
+    _instances.append({"name": _i["name"], "part": _i["part"], "rot": _rot, "translate": _tr,
+                       "bbox": {"min": [round(_bb0.XMin, 3), round(_bb0.YMin, 3), round(_bb0.ZMin, 3)],
+                                "max": [round(_bb0.XMax, 3), round(_bb0.YMax, 3), round(_bb0.ZMax, 3)]}})
 
 _MEASURE = ${measure ? 'True' : 'False'}
 _INTERF = ${interference ? 'True' : 'False'}
@@ -2008,6 +2046,13 @@ print("${BEGIN}" + __json.dumps(_safe(_payload)) + "${END}", flush=True)\n`
       let value
       try {
         value = JSON.parse(payload)
+        // A script failure arrives as {ok:false, error, traceback}; the line is
+        // the only actionable part, and the caller knows the source text.
+        if (value && typeof value.traceback === 'string') {
+          const hit = /<script>", line (\d+)/.exec(value.traceback)
+          if (hit) value.line = Number(hit[1])
+          value.traceback = value.traceback.slice(-4000)
+        }
       } catch (error) {
         return { ok: false, error: `helper returned non-JSON: ${String(error?.message ?? error)}`, raw: payload.slice(0, 500) }
       }
@@ -4464,8 +4509,18 @@ required: ['ops'],
         },
         instances: {
           type: 'array',
-          description: 'Placements: [{name, part, at:[x,y,z], rot?:[rx,ry,rz] degrees}].',
-          items: { type: 'object', properties: { name: { type: 'string' }, part: { type: 'string' }, at: { type: 'array', items: { type: 'number' } }, rot: { type: 'array', items: { type: 'number' } } }, required: ['name', 'part'] },
+          description: 'Placements: [{name, part, at:[x,y,z], rot?:[rx,ry,rz] degrees, pivot?}]. rot turns the part about ITS OWN ORIGIN (the file origin), then it is moved to at — not about its centre. Pass pivot:"center" to rotate about the part bbox centre, or pivot:[x,y,z] for an explicit point. Each instance comes back with its world bbox, so a pose that landed somewhere unexpected is visible without a second measure call.',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              part: { type: 'string' },
+              at: { type: 'array', items: { type: 'number' } },
+              rot: { type: 'array', items: { type: 'number' } },
+              pivot: { description: '"center" (part bbox centre), or [x,y,z] in the part frame. Omitted = the part origin, the historical behaviour.' },
+            },
+            required: ['name', 'part'],
+          },
         },
         target: { type: 'string', description: 'Optional .step/.stp output path for the whole assembly.' },
         title: { type: 'string', description: 'Panel title.' },
@@ -5640,7 +5695,7 @@ except Exception:
 `
     const code = isFeatures
       ? featuresScript(featureOps(doc), null, { cache, resume, sketches: doc.sketches })
-      : `${PRELUDE}\nP = ${JSON.stringify(doc.params ?? {})}\n${doc.script}\n${unifyTail}`
+      : `${PRELUDE}\nP = ${JSON.stringify(doc.params ?? {})}\n${scriptBody(doc.script)}\n${unifyTail}`
     // The scene carries the document's editable surface: the panel reads params
     // (and their descriptions) off the published meta rather than a second call.
     const paramMeta = doc.paramMeta ?? {}
@@ -5656,7 +5711,12 @@ except Exception:
       docKey: `model:${doc.name}`,
       sceneId: doc.stats?.sceneId || '',
     })
-    if (out.ok === false) return { ...out, name: doc.name, params: doc.params, graph: graphView(doc, out) }
+    if (out.ok === false) {
+      // "line 45" is only useful with the text of line 45 attached.
+      const line = Number.isFinite(out.line) ? out.line : null
+      const sourceLine = line && doc.script ? String(doc.script.split('\n')[line - 1] ?? '').trim() : ''
+      return { ...out, name: doc.name, params: doc.params, graph: graphView(doc, out), ...(line ? { line, source_line: sourceLine } : {}) }
+    }
     // run() returns volume/bounds but not triangle count, so read it back from
     // the row that was just published (a null here forced the panel to guess).
     const sceneId = out.sceneId ?? ''
@@ -5719,7 +5779,7 @@ except Exception:
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'show', 'create', 'update', 'revert', 'delete', 'rename', 'duplicate', 'move'], description: 'list / show / create / update / revert / delete / rename / duplicate / move' },
+        action: { type: 'string', enum: ['list', 'show', 'create', 'update', 'patch', 'revert', 'delete', 'rename', 'duplicate', 'move'], description: 'list / show / create / update / patch / revert / delete / rename / duplicate / move. patch edits a script by find/replace (the anchor must match exactly once); revert with rev:N restores the state recorded before revision N.' },
         folder: { type: 'string', description: 'Folder path for create / move ("鱼缸/背滤" or "" for the root). Folders are metadata: the model file never changes location, so moving never breaks history or exports.' },
         name: { type: 'string', description: 'Model name (中英文/数字/下划线/连字符).' },
         script: { type: 'string', description: 'FreeCAD Python source; reads params from `P`, binds the result to `scene`. Required for create unless kind is "features" or `from` is given.' },
@@ -5729,6 +5789,10 @@ except Exception:
         paramMeta: { type: 'object', description: 'Optional per-parameter documentation, e.g. {"高": {description: "托底到顶面的高度", unit: "mm"}}. Keys must be existing params; set a key to null to drop it. On update it is merged like params.' },
         params: { type: 'object', description: 'Parameter dict. On update these are merged into the existing params (set a key to null to delete it).' },
         note: { type: 'string', description: 'What this revision changed (kept in history).' },
+        find: { type: 'string', description: 'For action="patch": the exact snippet to replace. Must match exactly once, or the call is refused with the hit count (0 = the snippet is not in the current script, >1 = make it longer).' },
+        replace: { type: 'string', description: 'For action="patch": the replacement text (may be empty to delete the snippet).' },
+        patches: { type: 'array', items: { type: 'object', properties: { find: { type: 'string' }, replace: { type: 'string' } }, required: ['find'] }, description: 'For action="patch": apply several find/replace pairs in order; each anchor must match exactly once.' },
+        rev: { type: 'number', description: 'For action="revert": the revision index from doc show / cad_studio_changes (0 = the first recorded change). Restores the script/params/features recorded before that revision and reports before/after volume and faces. Omitted = revert the most recent change.' },
         to: { type: 'string', description: 'For action=rename / duplicate: the new model name.' },
         sketches: { type: 'object', description: 'For kind="features": named sketches stored in the document, e.g. {S1:{geometry:[{id:"g1",type:"line",p1:[0,0,0],p2:[80,0,0]}, …],constraints:[…]}}. A feature extrudes/revolves/lofts one with {kind:"extrude",sketch:"S1"}.' },
         export: { type: 'string', description: 'Also write the model out as STEP at this path (create / update / show). Saves the caller from re-implementing the feature emitter.' },
@@ -6197,7 +6261,7 @@ except Exception:
     bridge.noteModelsDir(dir)
     const head = doc.kind === 'features'
       ? featuresScript(featureOps(doc), '', { sketches: doc.sketches })
-      : `${PRELUDE}\nP = ${JSON.stringify(doc.params ?? {})}\n${doc.script}\n`
+      : `${PRELUDE}\nP = ${JSON.stringify(doc.params ?? {})}\n${scriptBody(doc.script)}\n`
     // The drawing/sheet/section scripts consume `_shapes`; a document binds its
     // result to `scene` (or `_shape`), so bridge the two here instead of asking
     // every caller to know which name a document happens to use.
@@ -6216,7 +6280,7 @@ for _n in ("scene", "_shape", "shape", "result"):
     await mkdir(dirname(target), { recursive: true })
     const head = doc.kind === 'features'
       ? featuresScript(featureOps(doc), target, { sketches: doc.sketches })
-      : `${PRELUDE}\nP = ${JSON.stringify(doc.params ?? {})}\n${doc.script}\n`
+      : `${PRELUDE}\nP = ${JSON.stringify(doc.params ?? {})}\n${scriptBody(doc.script)}\n`
     const unify = opts.unify !== false
     const code = doc.kind === 'features'
       ? head
@@ -6265,7 +6329,37 @@ __out = {"ok": True, "exported": ${JSON.stringify(target)}, "volume": round(scen
       // Who is writing. The panel's HTTP routes say so; a tool call is the agent.
       // Never inferred from the payload shape — the same function serves both.
       const by = args.by === 'panel' ? 'panel' : 'agent'
-      const action = String(args.action ?? '')
+      let action = String(args.action ?? '')
+      // Whole-script rewrites are the expensive way to change one constant, and
+      // a hand-edited回传 is how a whole file gets clobbered. `patch` says what
+      // to replace instead, and refuses an ambiguous anchor.
+      if (action === 'patch') {
+        const doc0 = await readModel(args.name, dir)
+        if (!doc0.script) {
+          return { ok: false, code: 'bad-input', error: `${doc0.name} 是特征文档，没有脚本可 patch；用 cad_studio_features 改特征` }
+        }
+        const list = Array.isArray(args.patches) ? args.patches : [{ find: args.find, replace: args.replace }]
+        let next = String(doc0.script)
+        const applied = []
+        for (const item of list) {
+          const find = String(item?.find ?? '')
+          const replace = String(item?.replace ?? '')
+          if (!find) return { ok: false, code: 'bad-input', error: 'patch 需要 find（要唯一匹配的原文）' }
+          const hits = next.split(find).length - 1
+          if (hits !== 1) {
+            return {
+              ok: false,
+              code: 'conflict',
+              error: `find 在脚本里命中 ${hits} 次（必须恰好 1 次）：${JSON.stringify(find.length > 80 ? `${find.slice(0, 80)}…` : find)}`,
+              hint: hits === 0 ? '把 find 换成脚本里真实存在的片段（doc show 能看当前脚本）' : '把 find 写长一点，让它只命中一处',
+            }
+          }
+          next = next.split(find).join(replace)
+          applied.push(find.slice(0, 40))
+        }
+        action = 'update'
+        args = { ...args, action: 'update', script: next, note: args.note ?? `patch ${applied.length} 处` }
+      }
       if (action === 'list') {
         await mkdir(dir, { recursive: true })
         const names = (await readdir(dir)).filter((f) => f.endsWith('.json')).map((f) => f.slice(0, -5))
@@ -6432,6 +6526,26 @@ __out = {"ok": True, "exported": ${JSON.stringify(target)}, "volume": round(scen
         const doc = await readModel(args.name, dir)
         const guard = by === 'agent' ? foreignWriteGuard(doc, by, args) : null
         if (guard && guard.ok === false) return guardRefusal(doc, guard, by)
+        const wantRev = Number.isInteger(args.rev) ? args.rev : null
+        if (wantRev !== null) {
+          if (wantRev < 0 || wantRev >= doc.history.length) {
+            throw new Error(`rev 超出范围：0..${doc.history.length - 1}（这个模型有 ${doc.history.length} 条历史）`)
+          }
+          const entry = doc.history[wantRev]
+          if (!entry?.prev) throw new Error(`第 ${wantRev} 版没有记录可回退的脚本状态`)
+          const beforeStats = { volume: doc.stats?.volume ?? null, faces: doc.stats?.faces ?? null }
+          doc.script = entry.prev.script
+          doc.params = entry.prev.params ?? doc.params
+          if (Array.isArray(entry.prev.features)) doc.features = JSON.parse(JSON.stringify(entry.prev.features))
+          const reverted = await rebuild(doc, dir, { note: `revert to rev ${wantRev}` })
+          recordChange(doc, { by, kind: 'doc.revert', detail: `回退到第 ${wantRev} 版（${entry.note ?? ''}）`.trim() })
+          await writeModel(doc, dir)
+          const outRev = await withChanges(doc, by, reverted, dir)
+          outRev.reverted = wantRev
+          outRev.before = beforeStats
+          outRev.after = { volume: reverted.volume ?? null, faces: reverted.faces ?? null }
+          return outRev
+        }
         const last = doc.history.pop()
         if (!last) throw new Error(`${doc.name} 没有可回退的历史`)
         if (last.prev) {
