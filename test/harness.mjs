@@ -2502,6 +2502,21 @@ endsolid t
   ok('pivot:"world" is refused with an explanation', world.ok === false && /pivot/.test(world.error || ''), JSON.stringify(world).slice(0, 200))
 }
 
+// ---- 8o. every scene-JSON fetch must decode its .dcs companion ----------
+// 0.33 moved geometry into the .dcs file. One open path (the file tab) fetched
+// the JSON and rendered it as-is for two releases: an empty canvas with a
+// "version mismatch" note. Guard the invariant, not the symptom.
+{
+  const csrc = readFileSync(join(HERE, '..', 'client.js'), 'utf8')
+  const needle = '${ROUTE}/scene/'
+  const sites = []
+  for (let i = csrc.indexOf(needle); i >= 0; i = csrc.indexOf(needle, i + 1)) sites.push(i)
+  const jsonSites = sites.filter((i) => csrc.slice(i, i + 260).includes("accept: 'application/json'"))
+  const undecoded = jsonSites.filter((i) => !csrc.slice(i, i + 900).includes('decodeBin('))
+  ok('client: a scene-JSON fetch is always followed by decodeBin', jsonSites.length >= 2 && undecoded.length === 0, `sites=${sites.length} json=${jsonSites.length} undecoded=${undecoded.length}`)
+  ok('client: the empty-canvas note no longer blames a version mismatch', !/版本不一致/.test(csrc), 'text')
+}
+
 // ---- 9. teardown --------------------------------------------------------
 for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [dispose warn]', e.message) } }
 // The persisted pointer must carry the same fields as a history row. It used

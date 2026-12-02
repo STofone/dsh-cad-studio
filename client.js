@@ -863,7 +863,7 @@ window.__ModuleLoader__.load({
         note.style.cssText = 'position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);max-width:82%;'
           + 'padding:10px 12px;border-radius:8px;font:12px/1.6 system-ui,sans-serif;text-align:center;'
           + 'background:rgba(127,127,127,.12);color:inherit;pointer-events:none;z-index:5'
-        note.textContent = '这个画面没有可绘制的几何：页面版本与宿主版本不一致（几何数据改走二进制传输）。刷新页面即可。'
+        note.textContent = '这个场景没有取到几何：可能是页面版本旧了（刷新试试），也可能是 .dcs 没拿到（看控制台里 /cad-studio/scene/*.dcs 的状态）。'
         host.appendChild(note)
       }
       const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true })
@@ -1348,6 +1348,10 @@ const FILE_EXTS = ['step', 'stp', 'iges', 'igs', 'brep', 'stl']
           const scene = await sceneRes.json().catch(() => null)
           if (!alive) return
           if (!scene || !scene.parts) { setError('场景读取失败'); return }
+          // Since 0.33 the JSON is metadata only; a file tab that skipped this
+          // step rendered an empty canvas and blamed a version mismatch.
+          await decodeBin(scene)
+          if (!alive) return
           setPayload(scene)
         }
         run().catch((err) => { if (alive) setError(String((err && err.message) || err)) })
