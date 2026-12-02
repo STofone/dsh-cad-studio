@@ -2408,6 +2408,100 @@ endsolid t
   ok('issue15: undo restores the row fields', drop.ok === true && Boolean(after.latest) && after.latest.docKey === row.docKey, `${JSON.stringify(drop).slice(0, 80)} / ${JSON.stringify(after.latest)}`)
 }
 
+// ---- 8m. issue #21: patch / revert rev / traceback ----------------------
+{
+  const name = 'issue21_patch'
+  try { await call('cad_studio_doc', { action: 'delete', name }) } catch {}
+  const made = await call('cad_studio_doc', {
+    action: 'create', name, kind: 'script',
+    params: { h: 20 },
+    script: 'scene = Part.makeBox(10, 10, P["h"])',
+  })
+  ok('patch: script model created', made.ok !== false && Math.round(made.volume) === 2000, JSON.stringify({ vol: made.volume }))
+
+  const patched = await call('cad_studio_doc', { action: 'patch', name, find: 'P["h"]', replace: '40' })
+  ok('patch: a unique anchor applies without resending the script', patched.ok === true && Math.round(patched.volume) === 4000, JSON.stringify({ vol: patched.volume, err: patched.error }))
+
+  // "0" occurs several times in the script: the anchor is ambiguous, and an
+  // ambiguous anchor is how a blind replace silently breaks a model.
+  const amb = await call('cad_studio_doc', { action: 'patch', name, find: '0', replace: '1' })
+  ok('patch: ambiguous anchor is refused with the hit count', amb.ok === false && amb.code === 'conflict' && /命中 \d+ 次/.test(amb.error || ''), JSON.stringify(amb).slice(0, 200))
+
+  const missing = await call('cad_studio_doc', { action: 'patch', name, find: 'P["nope"]', replace: '1' })
+  ok('patch: missing anchor is refused', missing.ok === false && /命中 0 次/.test(missing.error || ''), JSON.stringify(missing).slice(0, 160))
+
+  const after = await call('cad_studio_doc', { action: 'show', name })
+  ok('patch: refused patches leave the model untouched', Math.round(after.stats?.volume ?? 0) === 4000, `vol=${after.stats?.volume}`)
+
+  const rev = Math.max(0, (after.history || []).length - 1)
+  const back = await call('cad_studio_doc', { action: 'revert', name, rev })
+  ok('revert rev: the recorded prior state comes back', back.ok !== false && Math.round(back.volume) === 2000, JSON.stringify({ vol: back.volume, err: back.error }).slice(0, 200))
+  ok('revert rev: reports before and after', back.before && back.after && back.after.volume !== null, JSON.stringify({ before: back.before, after: back.after }).slice(0, 200))
+
+  // A failed script must say which line, not just "unsupported operand".
+  const bad = 'issue21_traceback'
+  try { await call('cad_studio_doc', { action: 'delete', name: bad }) } catch {}
+  await call('cad_studio_doc', { action: 'create', name: bad, kind: 'script', script: 'import Part\nscene = Part.makeBox(10, 10, 10)' })
+  const broken = await call('cad_studio_doc', {
+    action: 'update', name: bad,
+    script: 'import Part\nscene = Part.makeBox(10, 10, 10)\nboom = 1 - Part.Solid\n',
+  })
+  ok('traceback: a script failure carries a traceback', broken.ok === false && /Traceback/.test(broken.traceback || ''), JSON.stringify(broken).slice(0, 240))
+  ok('traceback: the line number points at the user script', broken.line === 3, `line=${broken.line}`)
+  ok('traceback: source_line quotes the offending line', /Part\.Solid/.test(broken.source_line || ''), `src=${broken.source_line}`)
+  ok('traceback: the document was rolled back', Math.round((await call('cad_studio_doc', { action: 'show', name: bad })).stats?.volume ?? 0) === 1000, 'rolled back')
+}
+
+// ---- 8n. issue #20: rot is about the part origin; pivot moves it --------
+{
+  const dir = tmpdir()
+  const partPath = `${dir}/issue20_box.step`
+  const made = await call('cad_studio_export', { target: partPath, code: 'scene = Part.makeBox(40, 10, 10)' })
+  ok('pivot: test part exported', made.ok === true && made.solids === 1, JSON.stringify({ bytes: made.bytes }))
+
+  const bboxCentre = (inst) => {
+    const bb = inst && inst.bbox
+    if (!bb || !Array.isArray(bb.min) || !Array.isArray(bb.max)) return null
+    return [0, 1, 2].map((i) => (bb.min[i] + bb.max[i]) / 2)
+  }
+
+  const plain = await call('cad_studio_assembly', {
+    parts: [{ name: 'b', path: partPath }],
+    instances: [{ name: 'o', part: 'b', at: [100, 50, 0], rot: [0, 0, 180] }],
+    title: 'harness_issue20_origin',
+  })
+  ok('pivot: assembly built', plain.ok === true, JSON.stringify({ err: plain.error }).slice(0, 160))
+  const sPlain = await loadSceneGeom(plain.sceneId)
+  const rowPlain = sPlain.instances.find((i) => i.name === 'o') || {}
+  ok('pivot: every instance row carries a world bbox', Array.isArray(rowPlain.bbox?.min) && rowPlain.bbox.min.length === 3, JSON.stringify(rowPlain).slice(0, 200))
+  const cPlain = bboxCentre(rowPlain) || []
+  ok('pivot: rotating about the origin moves the bbox centre off `at` (the documented default)', Math.abs(cPlain[0] - 100) > 15, `centre=${cPlain}`)
+
+  const centred = await call('cad_studio_assembly', {
+    parts: [{ name: 'b', path: partPath }],
+    instances: [{ name: 'c', part: 'b', at: [100, 50, 0], rot: [0, 0, 180], pivot: 'center' }],
+    title: 'harness_issue20_centre',
+  })
+  const sCentred = await loadSceneGeom(centred.sceneId)
+  const cCentre = bboxCentre(sCentred.instances.find((i) => i.name === 'c')) || []
+  ok('pivot:"center" keeps the bbox centre on `at`', Math.abs(cCentre[0] - 100) < 0.01 && Math.abs(cCentre[1] - 50) < 0.01, `centre=${cCentre}`)
+
+  const explicit = await call('cad_studio_assembly', {
+    parts: [{ name: 'b', path: partPath }],
+    instances: [{ name: 'e', part: 'b', at: [100, 50, 0], rot: [0, 0, 180], pivot: [20, 5, 5] }],
+    title: 'harness_issue20_explicit',
+  })
+  const sExplicit = await loadSceneGeom(explicit.sceneId)
+  const cExplicit = bboxCentre(sExplicit.instances.find((i) => i.name === 'e')) || []
+  ok('pivot:[x,y,z] rotates about the given point', Math.abs(cExplicit[0] - 100) < 0.01 && Math.abs(cExplicit[1] - 50) < 0.01, `centre=${cExplicit}`)
+
+  const world = await call('cad_studio_assembly', {
+    parts: [{ name: 'b', path: partPath }],
+    instances: [{ name: 'w', part: 'b', at: [0, 0, 0], pivot: 'world' }],
+  })
+  ok('pivot:"world" is refused with an explanation', world.ok === false && /pivot/.test(world.error || ''), JSON.stringify(world).slice(0, 200))
+}
+
 // ---- 9. teardown --------------------------------------------------------
 for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [dispose warn]', e.message) } }
 // The persisted pointer must carry the same fields as a history row. It used

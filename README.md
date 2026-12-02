@@ -16,7 +16,8 @@
 
 - [动一下看看](#动一下看看) · [安装](#安装) · [能力](#能力) · [界面](#界面)
 - 建模：[子形状选择器](#子形状选择器) · [增量重算](#增量重算) · [特征挂在面上](#特征挂在面上-atref) · [变量与表达式](#变量与表达式) · [参数说明](#参数说明)
-- 装配：[依赖关系](#依赖关系哪些东西会互相影响) · [装配直接进导出/检查/测量/出图](#装配直接进导出--检查--测量--出图) · [原地重建与体积口径](#原地重建装配deps-的体积口径)
+- 装配：[依赖关系](#依赖关系哪些东西会互相影响) · [装配直接进导出/检查/测量/出图](#装配直接进导出--检查--测量--出图) · [原地重建与体积口径](#原地重建装配deps-的体积口径) · [实例旋转中心与 pivot](#实例的旋转绕哪pivot0440)
+- 编辑：[改脚本不用整段重贴](#改脚本不用整段重贴patch0440) · [回退到某一版](#回退到某一版revert-rev0440) · [脚本报错会说是哪一行](#脚本报错会说是哪一行0440)
 - 数据：[场景几何的二进制传输](#场景几何的二进制传输) · [场景 JSON 协议](#场景-json-协议) · [数据放在哪](#数据放在哪) · [模型文档的网盘视图](#模型文档的网盘视图)
 - 其它：[Windows 支持](#windows-支持) · [已知限制](#已知限制) · [接口约定](#接口约定与踩过的坑) · [开发](#开发) · [修复记录](#修复记录)
 
@@ -244,6 +245,86 @@ npm 包：<https://www.npmjs.com/package/dsh-cad-studio>（`dsh plugin` / DSH �
 - 每条装配带 `totalVolume`，与 `cad_studio_scene {action:"list"}` 的 `volume`、`cad_studio_assembly {measure:true}` 的 `totalVolume` 三者同源、逐值相等；
 - `files[]` 里原来的 `volume` 改名 `partVolume` —— 它从来不是「这个部件贡献给装配的体积」（5 个零件 6 个实例时两者差一个实例数），旧名字就是在诱导误读；
 - `relink` / `rebuild` 返回 `volumeBefore / volumeAfter / volumeDelta`，判断「换了文件整体变小了 4,391.79」不用再去别处捞数。
+
+## 实例的旋转绕哪、pivot（0.44.0）
+
+`instances[].rot` 转的是**零件自己的原点**（文件里的原点），然后再把它搬到 `at`：
+
+```
+p' = R · p + at          ← 默认，历史行为
+```
+
+所以 `at` 是「零件原点落在哪」，不是「零件中心落在哪」。零件原点常常在角落或底面中心，于是 `rot:[0,0,180]` 之后几何会整体甩到 `at` 的另一侧——这不是 bug，但以前没有任何地方写明，也没有反馈，issue #20 就是这么踩的（`at:[787.5,92,46]` + 绕 Z 转 180°，箱体落到 Y 82.4–97.0，和多合一模块撞出 143.856 mm³）。
+
+想要「绕自己中心转」就显式说：
+
+```json
+{"name":"网罩下","part":"网罩下_v3","at":[787.5,92,46],"rot":[0,0,180],"pivot":"center"}
+```
+
+`pivot` 收三种值：
+
+| 值 | 旋转中心 | 等价公式 |
+|---|---|---|
+| 省略 / `"origin"` | 零件自身原点 | `p' = R·p + at` |
+| `"center"` | 该零件包围盒中心 | `p' = R·(p−P) + at`，P = `BoundBox.Center` |
+| `[x,y,z]` | 零件坐标系里的显式点 | 同上，P 由你给 |
+
+**没有 `"world"`**：世界原点旋转与 `at` 的组合含义不唯一（转动中心是世界原点、还是 `at`？），不实现，传了会明确报错。
+
+每一行实例现在都带世界包围盒，不用再单独 measure 一次就能看出位姿落错：
+
+```json
+{"name":"网罩下","part":"网罩下_v3","rot":[…],"translate":[787.5,92,46],
+ "bbox":{"min":[749.9,76.9,13.9],"max":[825.1,107.1,78.1]}}
+```
+
+`bbox` 是放置后的轴对齐包围盒（`BoundBox`，曲线面会略松）；`cad_studio_assembly {measure:true}` 里那份 `bounds` 是 `optimalBoundingBox()`，更紧，两个都留是有意的。
+
+## 改脚本不用整段重贴：`patch`（0.44.0）
+
+改一个常数不该把 3 KB 脚本整段回传——那既是 token 也是风险：手改过一版再贴回去，很容易把别处的改动覆盖掉。`patch` 只说要换什么：
+
+```json
+{"action":"patch","name":"马克杯","find":"H = 85.0","replace":"H = 95.0"}
+```
+
+规则是**锚点必须恰好命中一次**：
+
+- 命中 0 次 → `{ok:false, code:"conflict", error:"find 在脚本里命中 0 次…"}`，提示把 `find` 换成真实存在的片段；
+- 命中 ≥2 次 → 同样拒绝，并给出次数，提示把 `find` 写长一点。
+
+拒绝时**一个字节都不写**。要多处改就用 `patches:[{find,replace},…]`，按顺序应用，每条仍然要求唯一。特征文档（`kind:"features"`）没有脚本，`patch` 会直接告诉你改用 `cad_studio_features`。
+
+## 回退到某一版：`revert {rev}`（0.44.0）
+
+`doc show` / `cad_studio_changes` 能看到版本号，`revert` 可以指名回退：
+
+```json
+{"action":"revert","name":"马克杯","rev":16}
+```
+
+它取 `history[16].prev`（那次改动**之前**记录的脚本/参数/特征）重求值，并回报前后对比：
+
+```json
+{"reverted":16,"before":{"volume":142681.04,"faces":11},"after":{"volume":172133.471,"faces":11}}
+```
+
+不带 `rev` 仍是旧行为（回退最近一次改动并把它从历史里弹出）。
+
+## 脚本报错会说是哪一行（0.44.0）
+
+以前只得到一句 `unsupported operand type(s) for -: 'int' and 'Part.Solid'`，连是哪一行都不说。现在失败的返回值带三样：
+
+```json
+{"ok":false,
+ "error":"TypeError: unsupported operand type(s) for -: 'int' and 'Part.Solid'",
+ "line":3,
+ "source_line":"boom = 1 - Part.Solid",
+ "traceback":"Traceback (most recent call last):\n  File \"<script>\", line 3, in <module>\n…"}
+```
+
+实现方式是把用户脚本用 `exec(compile(src, "<script>", "exec"))` 跑（脚本里任何引号都不会破坏外壳），所以 `line` 就是你自己脚本的行号；`source_line` 是那一行的原文。脚本失败时文档照旧回滚到上一版，`reverted:true`。
 
 ## 场景几何的二进制传输
 

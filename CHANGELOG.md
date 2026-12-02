@@ -2,6 +2,13 @@
 
 只记「用户能感觉到」的变化。每条后面括号里是它关掉的 issue / PR。
 
+## 0.44.0
+
+- 装配实例的 `rot` **绕零件自身原点**这件事写进文档了，并新增 `pivot`：`"center"` 绕零件包围盒中心、`[x,y,z]` 绕显式点；`"world"` 不实现（含义不唯一，传了明确报错）。每一行实例现在都带世界 `bbox`，位姿落错一眼能看出来。（#20）
+- `cad_studio_doc {action:"patch"}`：只传 `{find, replace}` 改脚本，锚点必须恰好命中一次（0 次或多次都拒绝并给出次数，且不写任何字节）；多改动用 `patches:[…]`。整段重贴 3 KB 脚本这条路不用再走了。（#21）
+- `cad_studio_doc {action:"revert", rev:N}`：回退到第 N 版（取该版记录的前一状态），回报 `before/after` 的 `volume`、`faces`。（#21）
+- 脚本报错带 `line` / `source_line` / `traceback`：不再只有一句 `unsupported operand type(s)…`，直接指出自己脚本的第几行。（#21）
+
 ## 0.43.4
 
 - 修 #15：`state.json` 的 `latest` 指针不再丢字段（`docKey`/`parts`/`volume`…）。面板按 `docKey` 取外观，取不到就退回调色板，于是手动挑的颜色/透明度/显隐看着像没保存，重启后尤其明显。（#15 / #16）
