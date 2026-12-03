@@ -2525,6 +2525,26 @@ endsolid t
   ok('client: at least two open paths decode', callSites >= 2, `calls=${callSites}`)
 }
 
+// ---- 8p. one row per source file ----------------------------------------
+// Reopening a STEP used to append a row per click, so the model picker filled
+// up with identical "name_v3.0" entries. A file has one identity: path + mtime
+// + size, and the row carries it.
+{
+  const stepPath = join(TMPROOT, 'src-once.step')
+  await call('cad_studio_export', { code: 'scene = Part.makeBox(10, 10, 10)', target: stepPath })
+  const first = await call('cad_studio_open', { path: stepPath })
+  const second = await call('cad_studio_open', { path: stepPath })
+  ok('open reuses the scene of an unchanged file', first.sceneId === second.sceneId && second.reused === true, `${first.sceneId} vs ${second.sceneId} reused=${second.reused}`)
+  const rows = JSON.parse((await hit('/cad-studio/scenes')).body).scenes || []
+  const mine = rows.filter((r) => r.id === first.sceneId)
+  ok('reopening leaves exactly one row', mine.length === 1 && mine[0].source && mine[0].source.key.startsWith(stepPath), `rows=${mine.length}`)
+  ok('the row records the source identity', /\|\d/.test(mine[0].source.key), mine[0].source.key.slice(-24))
+  const docName = 'src-once-doc'
+  try { await call('cad_studio_doc', { action: 'delete', name: docName }) } catch {}
+  await call('cad_studio_doc', { action: 'create', name: docName, features: [{ id: 'f1', kind: 'box', size: [10, 10, 10] }] })
+  ok('a doc scene carries its docKey again', JSON.parse(readFileSync(join(TMPROOT, 'data', 'state.json'), 'utf8')).latest.docKey === `model:${docName}`, 'latest.docKey')
+}
+
 // ---- 9. teardown --------------------------------------------------------
 for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [dispose warn]', e.message) } }
 // The persisted pointer must carry the same fields as a history row. It used
