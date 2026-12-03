@@ -1414,6 +1414,50 @@ class FreeCadBridge {
    * deflection. Normals are not stored — the client recomputes them from the
    * quantised positions, which is what the JSON path already did.
    */
+  /**
+   * Fill a scene's parts back from its .dcs companion. Since 0.33 the scene
+   * JSON on disk carries metadata only, so anything that reloads a scene from
+   * disk (assembly records after a restart, mainly) would otherwise see parts
+   * with no vertices and publish an empty viewport.
+   */
+  async unpackScene(scene) {
+    const parts = Array.isArray(scene?.parts) ? scene.parts : []
+    const missing = parts.filter((p) => !Array.isArray(p.verts) || p.verts.length < 9)
+    if (!missing.length || !scene?.bin?.file) return scene
+    let buf
+    try {
+      buf = await readFile(join(FreeCadBridge.dataDir, 'scenes', scene.bin.file))
+    } catch {
+      return scene
+    }
+    if (buf.length < 12 || buf.toString('latin1', 0, 4) !== 'DCS2') return scene
+    const headerLen = buf.readUInt32LE(4)
+    let header
+    try {
+      header = JSON.parse(buf.toString('utf8', 8, 8 + headerLen))
+    } catch {
+      return scene
+    }
+    const base = 8 + headerLen
+    const table = new Map((header.parts || []).map((m) => [m.id, m]))
+    for (const part of parts) {
+      const meta = table.get(part.id)
+      if (!meta || !meta.vcount) continue
+      const verts = new Array(meta.vcount * 3)
+      for (let i = 0; i < meta.vcount; i += 1) {
+        for (let k = 0; k < 3; k += 1) {
+          const raw = buf.readUInt16LE(base + meta.posOff + i * 6 + k * 2)
+          verts[i * 3 + k] = meta.min[k] + raw * meta.step[k]
+        }
+      }
+      const tris = new Array(meta.tcount * 3)
+      for (let i = 0; i < tris.length; i += 1) tris[i] = buf.readUInt32LE(base + meta.idxOff + i * 4)
+      part.verts = verts
+      part.tris = tris
+    }
+    return scene
+  }
+
   async packScene(id, scene) {
     const parts = Array.isArray(scene.parts) ? scene.parts : []
     const hasGeometry = parts.some((p) => Array.isArray(p.verts) && p.verts.length >= 9)
@@ -1859,7 +1903,8 @@ class FreeCadBridge {
     if (!candidates.length && pointer.latest?.id) candidates.push(pointer.latest.id)
     for (const sceneId of candidates) {
       try {
-        const scene = JSON.parse(await readFile(join(FreeCadBridge.dataDir, 'scenes', `${sceneId}.json`), 'utf8'))
+        const raw = JSON.parse(await readFile(join(FreeCadBridge.dataDir, 'scenes', `${sceneId}.json`), 'utf8'))
+        const scene = await this.unpackScene(raw)
         if (!Array.isArray(scene.parts)) continue
         const seq = Number(String(meta.id).replace(/^asm-/, ''))
         if (Number.isFinite(seq) && seq > this.assemblySeq) this.assemblySeq = seq
@@ -5558,7 +5603,7 @@ required: ['ops'],
     const need = (cond, hint) => {
       if (!cond) throw new Error(`${where}：${hint}`)
     }
-    const tool = (v) => v && typeof v === 'object' && ['box', 'cylinder', 'sphere', 'cone', 'torus', 'extrude', 'revolve'].includes(String(v.kind))
+    const tool = (v) => v && typeof v === 'object' && ['box', 'cylinder', 'sphere', 'cone', 'torus', 'hole', 'extrude', 'revolve'].includes(String(v.kind))
     // Expressions are legal in the document, numbers at validation time.
     let probe = params
     try { probe = resolveParams(params, doc.vars, where) } catch (error) { throw new Error(`${where}：${error.message}`) }
