@@ -2545,6 +2545,27 @@ endsolid t
   ok('a doc scene carries its docKey again', JSON.parse(readFileSync(join(TMPROOT, 'data', 'state.json'), 'utf8')).latest.docKey === `model:${docName}`, 'latest.docKey')
 }
 
+// ---- 8q. manual scene delete from the panel -----------------------------
+// Opening a STEP publishes a scene; the user needs a way out of that row
+// without going through the AI. The route mirrors the tool's semantics: the
+// row and its cached geometry go, the model document does not.
+{
+  const stepPath = join(TMPROOT, 'src-drop.step')
+  await call('cad_studio_export', { code: 'scene = Part.makeBox(12, 12, 12)', target: stepPath })
+  const opened = await call('cad_studio_open', { path: stepPath })
+  const id = opened.sceneId
+  const bad = await hit('/cad-studio/scenes/delete', undefined, { id: 'nope' })
+  ok('scene delete rejects a bad id', bad.status === 400, `${bad.status}`)
+  const gone = await hit('/cad-studio/scenes/delete', undefined, { id })
+  const out = JSON.parse(gone.body)
+  ok('scene delete removes the row', gone.status === 200 && out.ok === true && (out.removed || []).includes(id), String(gone.body).slice(0, 120))
+  const rows = JSON.parse((await hit('/cad-studio/scenes')).body).scenes || []
+  ok('the deleted row is gone from the list', !rows.some((r) => r.id === id), `rows=${rows.length}`)
+  ok('its scene files are gone too', !existsSync(join(TMPROOT, 'data', 'scenes', `${id}.json`)) && !existsSync(join(TMPROOT, 'data', 'scenes', `${id}.dcs`)), id)
+  const csrc = readFileSync(join(HERE, '..', 'client.js'), 'utf8')
+  ok('client offers a delete affordance per row', csrc.includes("'data-cad-scene-del'") && csrc.includes('/scenes/delete'), 'ui')
+}
+
 // ---- 9. teardown --------------------------------------------------------
 for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [dispose warn]', e.message) } }
 // The persisted pointer must carry the same fields as a history row. It used
