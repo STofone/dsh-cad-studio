@@ -2515,6 +2515,14 @@ endsolid t
   const undecoded = jsonSites.filter((i) => !csrc.slice(i, i + 900).includes('decodeBin('))
   ok('client: a scene-JSON fetch is always followed by decodeBin', jsonSites.length >= 2 && undecoded.length === 0, `sites=${sites.length} json=${jsonSites.length} undecoded=${undecoded.length}`)
   ok('client: the empty-canvas note no longer blames a version mismatch', !/版本不一致/.test(csrc), 'text')
+  // Both callers live at different nesting depths (the panel, and the file
+  // viewer registered with better-sidebar). A definition nested inside Panel()
+  // is invisible to the viewer, which threw `decodeBin is not defined` in the
+  // tab and left the canvas empty — so pin the definition to module scope.
+  const defLine = csrc.split('\n').find((l) => l.includes('const decodeBin = ')) || ''
+  ok('client: decodeBin is defined at module scope', /^ {4}const decodeBin = /.test(defLine), JSON.stringify(defLine.slice(0, 60)))
+  const callSites = csrc.split('\n').filter((l) => l.includes('await decodeBin(')).length
+  ok('client: at least two open paths decode', callSites >= 2, `calls=${callSites}`)
 }
 
 // ---- 9. teardown --------------------------------------------------------

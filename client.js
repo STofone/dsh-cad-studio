@@ -1364,7 +1364,7 @@ const FILE_EXTS = ['step', 'stp', 'iges', 'igs', 'brep', 'stl']
         return `${new Set((payload.instances || []).map((i) => i.part)).size} 种零件 · ${Math.round(tris)} 三角形`
       }, [payload])
 
-      return h('div', { style: styles.root }, [
+      return h('div', { style: styles.root, 'data-cad-file-view': '1' }, [
         h('div', { key: 'head', style: styles.head }, [
           h('span', { key: 't', style: { ...styles.title, flex: '1 1 auto' } }, String(path).split('/').pop()),
           h('button', {
@@ -1388,6 +1388,42 @@ const FILE_EXTS = ['step', 'stp', 'iges', 'igs', 'brep', 'stl']
           }, h(ViewMenu, { theme, display, setDisplay, handleRef: viewportRef, onClose: () => setMenuOpen(false) })) : null,
         ]),
       ])
+    }
+
+    // Geometry arrives as a binary companion (docs/DESIGN-SCENE-BINARY.md):
+    // the JSON holds metadata only, the .dcs file holds u16-quantised
+    // positions + u32 indices. Decoding fills part.verts/part.tris so the
+    // graph builder below stays unchanged. A missing or corrupt .dcs leaves
+    // parts without geometry — the builder skips them instead of throwing.
+    const decodeBin = async (scene) => {
+      const bin = scene && scene.bin
+      if (!bin || !bin.file) return scene
+      try {
+        const res = await fetch(`${ROUTE}/scene/${encodeURIComponent(bin.file)}`, { headers: { accept: 'application/octet-stream' } })
+        if (!res.ok) return scene
+        const buf = await res.arrayBuffer()
+        const head = new DataView(buf)
+        if (new TextDecoder().decode(new Uint8Array(buf, 0, 4)) !== 'DCS2') return scene
+        const headerLen = head.getUint32(4, true)
+        const header = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 8, headerLen)))
+        const base = 8 + headerLen
+        const view = new DataView(buf, base)
+        const table = new Map((header.parts || []).map((p) => [p.id, p]))
+        for (const part of scene.parts || []) {
+          const meta = table.get(part.id)
+          if (!meta || !meta.vcount) continue
+          const verts = new Float32Array(meta.vcount * 3)
+          for (let i = 0; i < verts.length; i += 1) {
+            const k = i % 3
+            verts[i] = meta.min[k] + view.getUint16(meta.posOff + i * 2, true) * meta.step[k]
+          }
+          const tris = new Uint32Array(meta.tcount * 3)
+          for (let i = 0; i < tris.length; i += 1) tris[i] = view.getUint32(meta.idxOff + i * 4, true)
+          part.verts = verts
+          part.tris = tris
+        }
+      } catch {}
+      return scene
     }
 
     /** XCAF transfer leaves "Open CASCADE STEP translator 7.7" on unnamed solids;
@@ -1442,42 +1478,6 @@ const FILE_EXTS = ['step', 'stp', 'iges', 'igs', 'brep', 'stl']
       // switching to another scene does not.
       const visibleId = (payload && payload.__id) || ''
       const sceneKey = (payload && payload.assembly && payload.assembly.id) || visibleId
-
-      // Geometry arrives as a binary companion (docs/DESIGN-SCENE-BINARY.md):
-      // the JSON holds metadata only, the .dcs file holds u16-quantised
-      // positions + u32 indices. Decoding fills part.verts/part.tris so the
-      // graph builder below stays unchanged. A missing or corrupt .dcs leaves
-      // parts without geometry — the builder skips them instead of throwing.
-      const decodeBin = async (scene) => {
-        const bin = scene && scene.bin
-        if (!bin || !bin.file) return scene
-        try {
-          const res = await fetch(`${ROUTE}/scene/${encodeURIComponent(bin.file)}`, { headers: { accept: 'application/octet-stream' } })
-          if (!res.ok) return scene
-          const buf = await res.arrayBuffer()
-          const head = new DataView(buf)
-          if (new TextDecoder().decode(new Uint8Array(buf, 0, 4)) !== 'DCS2') return scene
-          const headerLen = head.getUint32(4, true)
-          const header = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 8, headerLen)))
-          const base = 8 + headerLen
-          const view = new DataView(buf, base)
-          const table = new Map((header.parts || []).map((p) => [p.id, p]))
-          for (const part of scene.parts || []) {
-            const meta = table.get(part.id)
-            if (!meta || !meta.vcount) continue
-            const verts = new Float32Array(meta.vcount * 3)
-            for (let i = 0; i < verts.length; i += 1) {
-              const k = i % 3
-              verts[i] = meta.min[k] + view.getUint16(meta.posOff + i * 2, true) * meta.step[k]
-            }
-            const tris = new Uint32Array(meta.tcount * 3)
-            for (let i = 0; i < tris.length; i += 1) tris[i] = view.getUint32(meta.idxOff + i * 4, true)
-            part.verts = verts
-            part.tris = tris
-          }
-        } catch {}
-        return scene
-      }
 
       const loadScene = async (id) => {
         if (!id) return null
