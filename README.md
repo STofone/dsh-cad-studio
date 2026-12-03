@@ -97,6 +97,7 @@ npm 包：<https://www.npmjs.com/package/dsh-cad-studio>（`dsh plugin` / DSH �
 | 装配 | `cad_studio_assembly` 按 STEP 文件引用零件，同名原地重建保住关节/mate/外观；`joint` / `mate` / `drive` / `explode` 做运动与爆炸图；`deps` 管来源文件（漂移检测、relink、rebuild、prune） |
 | 出图 | `drawing`（HLR → SVG 三视图）、`sheet`（图框 + 标题栏 + 三视图 + 尺寸，A4/A3/A2，可出 DXF）、`section`（截面，孔取负）、`unfold`（板材展开图 DXF/SVG）、`export`（STEP/STL/BREP/IGES）、`mesh`（打印网格：去重/补洞/减面） |
 | 检查 | `check`（有效实体 / 外壳闭合 / 体积 / 问题清单）、`measure`（体积/面积/包围盒/质心/按密度算质量）、`env` / `doctor` / `setup`（运行时自检与一键装 FreeCAD） |
+| 场景 | `+` 菜单里每一行右侧有 `×` | 点一次变「删?」，再点一次删掉这一行与它的缓存（`scenes/scene-N.json`/`.dcs`）；模型文档不动，重新打开或重建即可回来。重复行也会在列表首次加载时自动折叠 |
 | 协作 | `changes` 改动账本 + 写前守卫（人改过之后会话的写会被拒一次，带 `ifRev` 或 `force` 才覆盖）、跨重启的文档撤销、`scene`（场景列表/删除/改名/prune）、`legacy`（只读列出旧 dsh-cad 文档） |
 | 面板 | 多页签（上限 5，各自记住相机与配色）、点选联动、色块换色、显隐 / 透明度 / 线框 / 隔离、标准视图与重新取景、网格 / 轮廓 / 光影、零件树、操作历史、文档网盘视图、参数说明悬浮卡 |
 
