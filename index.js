@@ -1270,9 +1270,46 @@ class FreeCadBridge {
       const seen = new Set(this.history.map((h) => h.id))
       const merged = [...this.history, ...disk.filter((h) => !seen.has(h.id))]
       merged.sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')))
-      this.history = merged.slice(0, 30)
+      // One row per source file. Reopening a STEP used to append a row each
+      // time, so the model picker filled up with identical entries.
+      const bySource = new Set()
+      const byShape = new Set()
+      const keep = []
+      const droppedRows = []
+      for (const row of merged) {
+        const key = row && row.source && typeof row.source.key === 'string' ? row.source.key : ''
+        if (key) {
+          if (bySource.has(key)) { droppedRows.push(row); continue }
+          bySource.add(key)
+          keep.push(row)
+          continue
+        }
+        // Rows published before 0.44.3 carry no source identity. Two file opens
+        // of the same unchanged file are then indistinguishable from a model
+        // with the same counts — same title and same volume/triangles/parts is
+        // exactly what a repeated open produces, so collapse those too.
+        const shape = row && typeof row.title === 'string'
+          ? [row.title, row.volume, row.triangles, row.parts, row.instances, row.docKey ? '' : 'open'].join('\u0001')
+          : ''
+        if (shape && byShape.has(shape)) { droppedRows.push(row); continue }
+        if (shape) byShape.add(shape)
+        keep.push(row)
+      }
+      this.history = keep.slice(0, 30)
+      // Collapsed rows are gone from the list, so their payloads should not
+      // linger on disk either.
+      for (const row of droppedRows) {
+        if (this.touched.has(row.id)) continue
+        this.droppedScenes.add(row.id)
+        this.scenes.delete(row.id)
+        try { await rm(join(FreeCadBridge.dataDir, 'scenes', `${row.id}.json`), { force: true }) } catch {}
+        try { await rm(join(FreeCadBridge.dataDir, 'scenes', `${row.id}.dcs`), { force: true }) } catch {}
+      }
+      // /scenes and the panel's picker read state.json, not this in-memory
+      // list, so collapsing rows only becomes visible once it is written back.
+      if (droppedRows.length) await this.persist()
       if (!this.latest) {
-        const seedRow = (pointer.latest && merged.get(pointer.latest.id)) || this.history[0] || null
+        const seedRow = (pointer.latest && keep.find((h) => h.id === pointer.latest.id)) || this.history[0] || null
         if (seedRow) this.latest = { ...seedRow, scene: this.scenes.get(seedRow.id) ?? null }
       }
     } catch {}
@@ -1322,6 +1359,10 @@ class FreeCadBridge {
       scene.docKey = docKey
       scene.appearance = this.appearances[docKey] ?? null
     }
+    // Opening the same file twice must not stack a second row in the models
+    // list: the row carries the identity of what produced it, so a reopened
+    // file can be matched and reused (see openPath).
+    if (opts.source && typeof opts.source === 'object') scene.source = opts.source
     // Disk and the wire get the packed form; memory keeps the full scene
     // because a republish (drive / explode / mate) rebuilds instance matrices
     // from these parts and would otherwise lose the geometry.
@@ -1350,6 +1391,7 @@ class FreeCadBridge {
       triangles,
       volume,
       ...(docKey ? { docKey } : {}),
+      ...(scene.source ? { source: scene.source } : {}),
     }
     this.touched.add(id)
     this.history = [stats, ...this.history.filter((h) => h.id !== id)].slice(0, 30)
@@ -1979,7 +2021,7 @@ class FreeCadBridge {
     }
   }
 
-  async run(code, { title, publishHint = true, publish = true, meta = null, docKey = '', sceneId = '' } = {}) {
+  async run(code, { title, publishHint = true, publish = true, meta = null, docKey = '', sceneId = '', source = null } = {}) {
     const bin = this.refresh()
     if (!bin) {
       return { ok: false, error: process.platform === 'win32'
@@ -2064,7 +2106,7 @@ print("${BEGIN}" + __json.dumps(_safe(_payload)) + "${END}", flush=True)\n`
         // `meta` rides inside the scene payload: the panel reads the feature list
         // (and the assembly block) from there instead of calling a tool per frame.
         const scene = meta ? { ...value.scene, ...meta } : value.scene
-        const published = await this.publishScene(scene, title ?? value.title ?? 'untitled', this.currentSession ?? '', { docKey, id: sceneId })
+        const published = await this.publishScene(scene, title ?? value.title ?? 'untitled', this.currentSession ?? '', { docKey, id: sceneId, source })
         value.sceneId = published.id
         delete value.scene
       }
@@ -2876,6 +2918,28 @@ export function apply(ctx, config) {
     // go through the Mesh module. Mixing them up is exactly what produced
     // "Unknown extension" on a .stl click.
     const meshBranch = ext === 'stl'
+    // Reopening the same file reuses the scene it already produced. Without
+    // this, every look at a STEP appended another identical row to the model
+    // picker (a source file has one identity: path + mtime + size).
+    let source = null
+    try {
+      const info = await stat(path)
+      source = { path, mtime: info.mtimeMs, bytes: info.size, key: `${path}|${info.mtimeMs}|${info.size}` }
+      const prev = bridge.history.find((h) => h.source && h.source.key === source.key)
+      if (prev && existsSync(join(FreeCadBridge.dataDir, 'scenes', `${prev.id}.json`))) {
+        return {
+          ok: true,
+          path,
+          format: ext,
+          kind: meshBranch ? 'mesh' : 'brep',
+          volume: prev.volume,
+          triangles: prev.triangles,
+          title: prev.title,
+          sceneId: prev.id,
+          reused: true,
+        }
+      }
+    } catch {}
     const py = `
 _p = ${JSON.stringify(path)}
 if ${JSON.stringify(ext)} == "stl":
@@ -2913,7 +2977,7 @@ __out = {
     },
 }
 `
-    return bridge.run(`${PRELUDE}\n${py}`, { title: label })
+    return bridge.run(`${PRELUDE}\n${py}`, { title: label, source })
   }
 
   // ---- Agent tools -------------------------------------------------------
@@ -6833,6 +6897,9 @@ __out = {"ok": True, "exported": ${JSON.stringify(target)}, "volume": round(scen
       if (url.pathname === `${ROUTE_PREFIX}/scenes`) {
         // Model switcher feed: the persisted history is the truth, so a stale
         // route closure left by a hot reload still lists what is on disk.
+        // Hydrating first is what lets the loader collapse rows that describe
+        // the same source file (see hydrateHistory) before they are shown.
+        await bridge.hydrateHistory()
         try {
           const parsed = JSON.parse(await readFile(join(dir, 'state.json'), 'utf8'))
           // `scenes` is the model list (kept for older panels); `history` is the
