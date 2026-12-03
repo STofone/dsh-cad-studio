@@ -6909,6 +6909,28 @@ __out = {"ok": True, "exported": ${JSON.stringify(target)}, "volume": round(scen
           return send(200, JSON.stringify({ latest: null, scenes: [] }))
         }
       }
+      if (url.pathname === `${ROUTE_PREFIX}/scenes/delete` && req.method === 'POST') {
+        // Manual cleanup from the panel: drop a row the user does not want to
+        // keep (a STEP opened just to look at it). The scene files go with it;
+        // the model document is untouched, so nothing is lost that cannot be
+        // rebuilt by opening or rebuilding it again.
+        const body = await bodyOf().catch(() => null)
+        const ids = Array.isArray(body && body.ids) ? body.ids : (body && body.id ? [body.id] : [])
+        if (!ids.length) return send(400, JSON.stringify({ ok: false, error: 'need id or ids' }))
+        await bridge.hydrateHistory()
+        const removed = []
+        for (const raw of ids) {
+          const id = String(raw ?? '')
+          if (!/^scene-\d+$/.test(id)) return send(400, JSON.stringify({ ok: false, error: `bad scene id: ${id}` }))
+          try {
+            const out = await bridge.removeScene(id)
+            removed.push(out && out.removed ? out.removed : id)
+          } catch (err) {
+            return send(500, JSON.stringify({ ok: false, error: String(err && err.message ? err.message : err), removed }))
+          }
+        }
+        return send(200, JSON.stringify({ ok: true, removed, ...(await bridge.status()) }))
+      }
       if (url.pathname === `${ROUTE_PREFIX}/appearance` && req.method === 'POST') {
         // Colours / visibility picked by hand in the panel: stored per model so
         // a reload or a restart shows the same look.

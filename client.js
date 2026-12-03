@@ -136,6 +136,14 @@ window.__ModuleLoader__.load({
       // as tabs open and close.
       addMenu: { position: 'absolute', top: 'calc(100% + 4px)', zIndex: 40, width: 224, maxHeight: 300, overflowY: 'auto', display: 'flex', flexDirection: 'column', padding: 3, borderRadius: 8, border: '1px solid', boxShadow: '0 10px 26px rgba(0,0,0,.32)' },
       addRow: (active) => ({ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0, padding: '5px 7px', borderRadius: 6, border: 'none', background: active ? 'rgba(77,107,254,.16)' : 'transparent', textAlign: 'left', cursor: 'pointer', font: 'inherit' }),
+      addWrap: { display: 'flex', alignItems: 'stretch', gap: 2, minWidth: 0 },
+      addDel: (confirm) => ({
+        flex: '0 0 auto', width: 24, padding: 0, borderRadius: 6, cursor: 'pointer', font: 'inherit',
+        fontSize: confirm ? 9.5 : 13, lineHeight: 1, color: confirm ? '#fff' : 'inherit',
+        background: confirm ? '#c2413a' : 'transparent',
+        border: confirm ? '1px solid #c2413a' : '1px solid transparent',
+        opacity: confirm ? 1 : 0.55,
+      }),
       addHint: { padding: '6px 8px', fontSize: 10.5, opacity: 0.6 },
       // A model tab is laid out at the width it would have with five tabs open
       // (--cad-tab-basis on the strip), so adding the first one does not stretch
@@ -1561,6 +1569,45 @@ const FILE_EXTS = ['step', 'stp', 'iges', 'igs', 'brep', 'stl']
        * because two tabs on one model are two independent viewpoints (that is
        * what the "+" is for). At MAX_TABS the oldest tab is pushed out.
        */
+      // Deleting a row is the only exit from "I opened this STEP just to look
+      // at it". Two clicks rather than a modal: the menu is small and a native
+      // confirm() would stall the whole panel.
+      const [delConfirm, setDelConfirm] = useState('')
+      const delTimer = useRef(0)
+      const delScene = async (id) => {
+        if (delConfirm !== id) {
+          setDelConfirm(id)
+          clearTimeout(delTimer.current)
+          delTimer.current = setTimeout(() => setDelConfirm(''), 4000)
+          return
+        }
+        clearTimeout(delTimer.current)
+        setDelConfirm('')
+        try {
+          const res = await fetch(`${ROUTE}/scenes/delete`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify({ id }),
+          })
+          const out = await res.json().catch(() => ({}))
+          if (!res.ok || !out.ok) {
+            setError(out.error || `删除失败（${res.status}）`)
+            return
+          }
+          const listRes = await fetch(`${ROUTE}/scenes`, { headers: { accept: 'application/json' } })
+          const list = listRes.ok ? await listRes.json() : null
+          const rows = (list && list.scenes) || []
+          setScenes(rows)
+          setError('')
+          if (id === activeModel) {
+            const next = rows[0] || null
+            if (next) await openModel(next.id)
+          }
+        } catch (err) {
+          setError(String(err && err.message ? err.message : err))
+        }
+      }
+
       const openModel = async (id) => {
         const scene = await loadScene(id)
         if (!scene) return
@@ -3488,16 +3535,28 @@ const FILE_EXTS = ['step', 'stp', 'iges', 'igs', 'brep', 'stl']
                   'data-cad-addmenu': '1',
                   style: { ...styles.addMenu, ...(addAlign === 'right' ? { right: 0, left: 'auto' } : { left: 0, right: 'auto' }), background: panelSkin.background, borderColor: panelSkin.borderColor, color: panelSkin.color },
                 }, scenes.length
-                  ? scenes.map((sc) => h('button', {
-                    key: sc.id,
-                    type: 'button',
-                    'data-cad-add-scene': sc.id,
-                    style: styles.addRow(sc.id === activeModel),
-                    title: `${shortName(sc)}（${sc.instances || 0} 实例 · ${sc.parts || 0} 零件）`,
-                    onClick: () => { setAddOpen(false); openModel(sc.id) },
-                  }, [
-                    h('span', { key: 'n', style: { ...styles.modelName, fontWeight: sc.id === activeModel ? 600 : 400 } }, shortName(sc)),
-                    h('span', { key: 'm', style: styles.modelMeta }, `${sc.instances || 0} 实例 · ${sc.parts || 0} 零件`),
+                  ? scenes.map((sc) => h('div', { key: sc.id, style: styles.addWrap }, [
+                    h('button', {
+                      key: 'o',
+                      type: 'button',
+                      'data-cad-add-scene': sc.id,
+                      style: styles.addRow(sc.id === activeModel),
+                      title: `${shortName(sc)}（${sc.instances || 0} 实例 · ${sc.parts || 0} 零件）`,
+                      onClick: () => { setAddOpen(false); openModel(sc.id) },
+                    }, [
+                      h('span', { key: 'n', style: { ...styles.modelName, fontWeight: sc.id === activeModel ? 600 : 400 } }, shortName(sc)),
+                      h('span', { key: 'm', style: styles.modelMeta }, `${sc.instances || 0} 实例 · ${sc.parts || 0} 零件`),
+                    ]),
+                    h('button', {
+                      key: 'd',
+                      type: 'button',
+                      'data-cad-scene-del': sc.id,
+                      'data-cad-scene-del-state': delConfirm === sc.id ? 'confirm' : 'idle',
+                      style: styles.addDel(delConfirm === sc.id),
+                      title: delConfirm === sc.id ? '再点一次就删掉这一行（模型文件不动）' : '从列表里删掉这一行',
+                      'aria-label': delConfirm === sc.id ? '确认删除这一行' : '删除这一行',
+                      onClick: (event) => { event.stopPropagation(); delScene(sc.id) },
+                    }, delConfirm === sc.id ? '删?' : '×'),
                   ]))
                   : h('div', { key: 'none', style: styles.addHint }, '还没有别的模型'))
                 : null,
