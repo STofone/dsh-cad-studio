@@ -943,7 +943,10 @@ for _i in _INSTS:
 _MEASURE = ${measure ? 'True' : 'False'}
 _INTERF = ${interference ? 'True' : 'False'}
 
-__out = {"ok": True, "instances": len(_instances), "parts": len(_parts),
+__out = {"ok": True, "instances": len(_instances), "parts": len(_parts), "partCount": len(_parts),
+         "totalVolume": round(sum(float(_s.Volume) for _s in _placed), 3),
+         "partVolumes": [{"name": _p.get("id"), "volume": round(float(_p.get("volume") or 0), 3),
+                          "instances": [_i["name"] for _i in _INSTS if _i["part"] == _p.get("id")]} for _p in _parts],
          "scene": {"parts": _parts, "instances": _instances}}
 
 if _MEASURE:
@@ -2826,7 +2829,15 @@ for _idx, _op in enumerate(_OPS):
         elif _k == "mirror":
             _shape = _shape.mirror(_v3(_op.get("at")), _dir(_op.get("normal")))
         else:
-            raise RuntimeError("未知特征：" + str(_k))
+            _KNOWN = ("box/cylinder/sphere/cone/torus/hole/extrude/revolve/loft/sweep/fuse/cut/common/"
+                      "fillet/chamfer/shell/pattern_linear/pattern_circular/translate/rotate/mirror")
+            _HINT = {
+                "hole": "hole 不能单独当一个特征：写成 {kind:'cut', with:{kind:'hole', at:[x,y,z], r:r, depth:d}}",
+                "pocket": "没有 pocket：用 {kind:'cut', with:{kind:'box', ...}} 挖方坑",
+                "boolean": "没有 boolean：用 fuse/cut/common",
+                "move": "没有 move：用 translate/rotate",
+            }
+            raise RuntimeError("未知特征：" + str(_k) + "（" + _HINT.get(_k, "可用：" + _KNOWN) + "）")
     except Exception as _e:
         # A failing node must not roll the document back: record it, keep the
         # last good shape, and stop — every later node is blocked by it, which
