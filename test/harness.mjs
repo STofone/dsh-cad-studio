@@ -2581,6 +2581,35 @@ for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [di
   ok('pointer matches its history row', row.docKey === lat.docKey && row.parts === lat.parts, `${lat.docKey}/${lat.parts} vs ${row.docKey}/${row.parts}`)
 }
 
+// ---- 8p. the declared schema must match what the implementation accepts ----
+// Tool arguments pass through JSON-schema validation, which silently drops keys the
+// schema does not declare; this file calls execute() directly, so a key that is read
+// but undeclared stays green here and is dead on the real tool path. That is exactly
+// how `assembly` stayed missing from eleven schemas through 0.43.x while the code and
+// the descriptions advertised it. The wrapped execute() we get at registration reads
+// `args` wholesale, so a generic "reads-but-undeclared" scan is not possible from the
+// outside (tracked as a known limitation) — instead each tool that takes an assembly
+// is named here, and the list fails loudly if a schema loses the key.
+{
+  const reg = new Map()
+  const c = { logger: ctx.logger, effect: (fn) => fn(), get: () => undefined, webServer: { register: () => () => {} },
+    tools: { register: (d) => { reg.set(d.name, d); return () => {} } } }
+  apply(c, { modelsDir: join(TMPROOT, 'schema-models') })
+
+  const assemTools = ['export', 'drawing', 'sheet', 'measure', 'check', 'unfold', 'mesh', 'section', 'drive', 'mate', 'explode', 'assembly']
+  const missing = assemTools.filter((t) => !Object.keys(reg.get('cad_studio_' + t)?.parameters?.properties ?? {}).includes('assembly'))
+  ok('assembly is accepted wherever the implementation takes it', missing.length === 0, missing.join(' '))
+
+  const blank = []
+  for (const [name, def] of reg) {
+    for (const [k, v] of Object.entries(def.parameters?.properties ?? {})) if (!v.description) blank.push(`${name}:${k}`)
+  }
+  ok('every parameter carries a description', blank.length === 0, blank.join(' '))
+
+  const noOut = [...reg].filter(([, d]) => !d.output?.schema).map(([n]) => n)
+  ok('every tool declares its output schema', noOut.length === 0, noOut.join(' '))
+}
+
 ok('all tools unregistered on dispose', tools.size === 0, [...tools.keys()].join(','))
 
 console.log(`\n${fail.length === 0 ? 'ALL PASS' : 'FAILURES'}  ${pass} passed, ${fail.length} failed`)
