@@ -186,6 +186,12 @@ npm 包：<https://www.npmjs.com/package/dsh-cad-studio>（`dsh plugin` / DSH �
                             "at": ["w/2", "d/2", "-t"]}}]}
 ```
 
+模型内容也可以整体塞进 `spec`（`{script?, kind?, features?, sketches?, params?, paramMeta?, from?}`），比平铺参数更好拼给脚本 —— 冲突时 `spec` 里的键胜过平铺键：
+
+```json
+{"action":"create","name":"box","spec":{"kind":"features","features":[{"kind":"box","size":[10,10,10]}]}}
+```
+
 改 `w` 只需 `cad_studio_doc {"action":"update","vars":{"w":200}}`，所有依赖它的尺寸一起变
 （100→200 实测体积 76858.41→147433.63 mm³）。表达式由 60 行 shunting-yard 在 JS 里算，
 **绝不用 `eval`、也不交给 FreeCAD**：只接受 `数字 / 变量名 / + - * / ( ) / 一元负号`，
@@ -205,7 +211,7 @@ npm 包：<https://www.npmjs.com/package/dsh-cad-studio>（`dsh plugin` / DSH �
 
 ## 依赖关系（哪些东西会互相影响）
 
-`cad_studio_features {action:"list"}` 与 `cad_studio_doc {action:"show"}` 返回的 `graph.nodes`
+`cad_studio_edit {action:"list"}` 与 `cad_studio_doc {action:"show"}` 返回的 `graph.nodes`
 里，每个节点带 `dependsOn / dependents / anchored`：特征是顺序求值链（`f3` 依赖 `f2`），
 `anchored: true` 表示它还跟着某个面走。这是如实的表示——我们不假装有一个比实际更复杂的图。
 
@@ -228,9 +234,10 @@ npm 包：<https://www.npmjs.com/package/dsh-cad-studio>（`dsh plugin` / DSH �
 
 同一版里几处小修：
 
+- `cad_studio_sheet {frame:false}` 出一张**没有图框、没有标题栏**的纯三视图（原来的 `cad_studio_drawing` 就是它）；`frame` 默认 `true`，`dims` 默认跟随 `frame`。
 - `cad_studio_sheet` 显式给 `scale` 时按**整块三视图**算能不能放下；放不下就降到可容纳的比例并返回 `clipped: true` + `warn`（以前只按单个视图估，俯视图会被挤出图框、压到标题栏上）；
 - 装配场景落盘时把 `assembly` 元数据一起写回场景文件，重载面板不会再丢关节和标题；
-- `measure / check / drawing / sheet / unfold / mesh / section / export` 默认不再往模型列表里塞一行（探针不再变成「场景」）；
+- `measure / check / sheet / unfold / mesh / section / export` 默认不再往模型列表里塞一行（探针不再变成「场景」）；
 - `cad_studio_doc` 的脚本模型：`print()` 的内容回到 `stdout`，`__out` 里的自定义字段回到 `out`，`triangles` 随重建刷新 —— 以前脚本唯一的诊断通道被丢掉了，只剩 `errors: []`。
 
 ## 原地重建装配、`deps` 的体积口径
@@ -300,7 +307,7 @@ npm 包：<https://www.npmjs.com/package/dsh-cad-studio>（`dsh plugin` / DSH �
 
 | 层 | 覆盖 | 谁能用 |
 |---|---|---|
-| 文档 | 特征增删改、移动、抑制、回滚点、变量 | 面板 `Ctrl+Z` / 工具 `cad_studio_features {action:"undo"}` |
+| 文档 | 特征增删改、移动、抑制、回滚点、变量 | 面板 `Ctrl+Z` / 工具 `cad_studio_edit {action:"undo"}` |
 | 装配 | 关节值、关节增删、爆炸系数 | 工具 `cad_studio_undo` / `cad_studio_redo`（`scope: auto｜assembly｜doc`） |
 | 外观 | 透明度、颜色、显隐、线框、隔离 | 面板 `Ctrl+Z` / 面板右上角 ↶↷（只活在这个浏览器页签里） |
 
