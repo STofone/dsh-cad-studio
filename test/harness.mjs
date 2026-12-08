@@ -2662,9 +2662,26 @@ scene = s`
 
   // Leave a document scene as the newest one: the pointer check below reads
   // state.json after every tool is disposed and expects `latest.docKey`.
-  const doc = await call('cad_studio_doc', { action: 'create', name: 's8s_pointer', kind: 'features',
+  const doc = await call('cad_studio_doc', { action: 'create', name: `s8s_pointer_${process.pid}`, kind: 'features',
     features: [{ kind: 'box', size: [2, 2, 2] }] })
   ok('issue #34 block leaves a document scene last', doc.ok === true, JSON.stringify({ ok: doc.ok, error: doc.error }))
+}
+
+// ---- 8t. issue #36: a named one-shot build is addressable, an unnamed one is
+// honestly doc-less (the pointer must not inherit a previous scene's docKey).
+// The unnamed case runs FIRST so the newest scene is the named one — the
+// pointer check below reads state.json last.
+{
+  const anon = await call('cad_studio_build', { ops: [{ kind: 'box', size: [3, 3, 3] }] })
+  ok('unnamed build still publishes', anon.ok === true, JSON.stringify({ ok: anon.ok, err: anon.error }))
+  const st2 = JSON.parse(readFileSync(join(TMPROOT, 'data', 'state.json'), 'utf8'))
+  ok('unnamed build has no docKey (nothing to point at)', !st2.latest?.docKey && st2.latest?.title === 'feature', JSON.stringify(st2.latest))
+
+  const named = await call('cad_studio_build', { name: 's8t_named', ops: [{ kind: 'box', size: [4, 4, 4] }] })
+  ok('named build publishes', named.ok === true && typeof named.sceneId === 'string', JSON.stringify({ ok: named.ok, err: named.error }))
+  const st = JSON.parse(readFileSync(join(TMPROOT, 'data', 'state.json'), 'utf8'))
+  ok('named build keeps its name as the scene title', st.latest?.title === 's8t_named', JSON.stringify(st.latest))
+  ok('named build keys the scene as model:<name>', st.latest?.docKey === 'model:s8t_named', JSON.stringify(st.latest?.docKey))
 }
 
 for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [dispose warn]', e.message) } }

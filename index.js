@@ -4509,6 +4509,7 @@ else:
           items: { type: 'object' },
         },
         title: { type: 'string', description: 'Panel title for the published scene.' },
+        name: { type: 'string', description: 'Model name: the scene is listed under it and keyed as model:<name>, like a document. Optional.' },
         export: { type: 'string', description: 'Optional .step/.stp path to also write the result.' },
         sketches: { type: 'object', description: 'Sketches by name: {S1:{geometry:[{id,type,...}],constraints:[{id,type,...}]}}. A feature extrudes one with {kind:"extrude",sketch:"S1"}.' },
       },
@@ -4520,12 +4521,16 @@ required: ['ops'],
       schema: { type: 'object', properties: { ok: { type: 'boolean' }, sceneId: { type: 'string' }, volume: { type: 'number' }, features: { type: 'number' } } },
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
-    execute: async ({ ops, title, sketches, export: exportPath, assembly}) => {
+    execute: async ({ ops, name, title, sketches, export: exportPath, assembly}) => {
       if (!Array.isArray(ops) || !ops.length) return { ok: false, error: 'ops 不能为空：至少给一个图元' }
       const unknown = ops.find((op) => !op || !FEATURE_KINDS.includes(op.kind))
       if (unknown) return { ok: false, error: `不支持的特征：${unknown?.kind ?? '(空)'}（可用 ${FEATURE_KINDS.join(' / ')}）` }
       const py = featuresScript(ops, exportPath, { sketches })
-      return bridge.run(py, { title: title ?? 'feature' })
+      // A named one-shot build behaves like a document scene: it is listed under
+      // its name and the persisted pointer keeps its docKey, so the saved look
+      // survives a restart (issue #36). Unnamed builds stay doc-less on purpose:
+      // there is no document for the pointer to name.
+      return bridge.run(py, { title: title ?? name ?? 'feature', docKey: name ? `model:${name}` : '' })
     },
   })
 
