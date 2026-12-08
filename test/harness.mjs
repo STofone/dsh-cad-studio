@@ -387,7 +387,7 @@ endsolid t
   ok('export rejects unknown format', badFormat.ok === false && /unsupported export format/i.test(String(badFormat.error)), String(badFormat.error).slice(0, 90))
 
   const svg = `${dir}/box.svg`
-  const drawing = await call('cad_studio_drawing', { target: svg, source: step })
+  const drawing = await call('cad_studio_sheet', { frame: false, target: svg, source: step })
   ok('drawing writes SVG', drawing.ok === true && drawing.bytes > 300, JSON.stringify({ bytes: drawing.bytes, views: drawing.views }))
   ok('drawing lays out three views', Array.isArray(drawing.views) && drawing.views.length === 3, String(drawing.views))
 
@@ -473,33 +473,33 @@ endsolid t
   ok('feature doc keeps ids', Array.isArray(made.features) && made.features.map((f) => f.id).join(',') === 'f1,f2', JSON.stringify(made.features?.map((f) => f.id)))
 
   // The whole point: change one number, nothing else moves.
-  const wider = await call('cad_studio_features', {
+  const wider = await call('cad_studio_edit', {
     model, action: 'update', feature: { id: 'f2', params: { with: { kind: 'cylinder', r: 9, h: 30, at: [30, 20, -5] } } },
   })
   ok('feature update rebuilds', wider.ok === true && near(wider.volume, 42910.44, 2), String(wider.volume))
 
-  const added = await call('cad_studio_features', { model, action: 'add', feature: { kind: 'fillet', label: '圆角', r: 2 } })
+  const added = await call('cad_studio_edit', { model, action: 'add', feature: { kind: 'fillet', label: '圆角', r: 2 } })
   // A fillet rounds the edges, so the volume goes DOWN from the sharp body.
   ok('feature add appends and rebuilds', added.ok === true && added.features.length === 3 && added.volume < 42910 && added.volume > 41000, String(added.volume))
 
-  const off = await call('cad_studio_features', { model, action: 'toggle', feature: { id: 'f3', enabled: false } })
+  const off = await call('cad_studio_edit', { model, action: 'toggle', feature: { id: 'f3', enabled: false } })
   ok('feature toggle suppresses a step', off.ok === true && off.features.find((f) => f.id === 'f3').enabled === false && near(off.volume, 42910.62, 2), String(off.volume))
 
-  const moved = await call('cad_studio_features', { model, action: 'move', id: 'f3', to: 0 })
+  const moved = await call('cad_studio_edit', { model, action: 'move', id: 'f3', to: 0 })
   ok('feature move reorders', moved.ok === true && moved.features[0].id === 'f3', JSON.stringify(moved.features?.map((f) => f.id)))
 
   // Every rebuild must reuse one row in the models list, not stack new ones.
   const modelRows = JSON.parse((await hit('/cad-studio/scenes')).body).scenes.filter((s) => s.title === model)
   ok('feature rebuilds keep one row in the models list', modelRows.length === 1, `rows=${modelRows.length} ids=${modelRows.map((r) => r.id).join(',')}`)
 
-  const listed = await call('cad_studio_features', { model, action: 'list' })
+  const listed = await call('cad_studio_edit', { model, action: 'list' })
   ok('feature list action', listed.ok === true && listed.features.length === 3 && listed.kind === 'features', String(listed.features?.length))
 
   // A bad edit is *saved and flagged*, not silently rolled back: the document
   // answers "accepted", the graph answers "this node failed, the rest is blocked".
   const shown = await call('cad_studio_doc', { action: 'show', name: model })
   ok('feature doc survives edits and a bad value', shown.ok === true && Array.isArray(shown.features) && shown.features.length === 3, String(shown.features?.length))
-  const removedFeature = await call('cad_studio_features', { model, action: 'remove', id: 'f3' })
+  const removedFeature = await call('cad_studio_edit', { model, action: 'remove', id: 'f3' })
   ok('feature remove', removedFeature.ok === true && removedFeature.features.length === 2, String(removedFeature.features?.length))
 
   // ---- Phase 1: graph semantics on a model of its own -------------------
@@ -516,39 +516,39 @@ endsolid t
   ok('graph model builds', gMade.ok === true && gMade.volume > 42000 && gMade.volume < 43978, String(gMade.volume))
 
   // Failure isolation: a node that throws is named, kept, and blocks the rest.
-  const bad = await call('cad_studio_features', { model: gModel, action: 'add', feature: { kind: 'fillet', label: '太大', r: 5000 } })
+  const bad = await call('cad_studio_edit', { model: gModel, action: 'add', feature: { kind: 'fillet', label: '太大', r: 5000 } })
   ok('a failing node is saved as failed, not rejected', bad.ok === true && bad.evaluated === false, JSON.stringify({ ok: bad.ok, evaluated: bad.evaluated }))
   const badNode = (bad.graph?.nodes || []).find((n) => n.status === 'failed')
   ok('graph names the failing node', badNode?.id === 'f4' && Boolean(badNode?.message), JSON.stringify(badNode || {}))
-  const after = await call('cad_studio_features', { model: gModel, action: 'list' })
+  const after = await call('cad_studio_edit', { model: gModel, action: 'list' })
   ok('a failed node stays in the document', after.features.length === 4, String(after.features?.length))
 
-  const undoBad = await call('cad_studio_features', { model: gModel, action: 'undo' })
+  const undoBad = await call('cad_studio_edit', { model: gModel, action: 'undo' })
   ok('undo removes the failed node', undoBad.ok === true && undoBad.features.length === 3 && undoBad.evaluated !== false, JSON.stringify({ n: undoBad.features?.length, v: undoBad.volume }))
-  const redoBad = await call('cad_studio_features', { model: gModel, action: 'redo' })
+  const redoBad = await call('cad_studio_edit', { model: gModel, action: 'redo' })
   ok('redo brings it back', redoBad.ok === true && redoBad.features.length === 4, String(redoBad.features?.length))
-  await call('cad_studio_features', { model: gModel, action: 'undo' })
+  await call('cad_studio_edit', { model: gModel, action: 'undo' })
 
   // Tip = evaluate only up to this feature (FreeCAD Tip / Onshape rollback bar).
-  const tipped = await call('cad_studio_features', { model: gModel, action: 'tip', id: 'f1' })
+  const tipped = await call('cad_studio_edit', { model: gModel, action: 'tip', id: 'f1' })
   ok('tip evaluates only up to the chosen feature', tipped.ok === true && near(tipped.volume, 48000, 1), String(tipped.volume))
   ok('nodes past the tip are skipped', (tipped.graph?.nodes || []).filter((n) => n.status === 'skipped').length === 2, JSON.stringify((tipped.graph?.nodes || []).map((n) => n.id + ':' + n.status)))
-  await call('cad_studio_features', { model: gModel, action: 'tip' })
+  await call('cad_studio_edit', { model: gModel, action: 'tip' })
   const untipped = await call('cad_studio_doc', { action: 'show', name: gModel })
   ok('clearing the tip brings the whole tree back', untipped.ok === true && untipped.stats.volume > 42000 && untipped.stats.volume < 43978, String(untipped.stats?.volume))
 
   // Suppress is an alias of toggle and shows as skipped, not as an error.
-  const sup = await call('cad_studio_features', { model: gModel, action: 'suppress', id: 'f3', value: true })
+  const sup = await call('cad_studio_edit', { model: gModel, action: 'suppress', id: 'f3', value: true })
   ok('suppress aliases toggle', sup.ok === true && sup.features.find((f) => f.id === 'f3').enabled === false, JSON.stringify(sup.features?.map((f) => f.id + ':' + f.enabled)))
   ok('a suppressed node is skipped in the graph', (sup.graph?.nodes || []).find((n) => n.id === 'f3')?.status === 'skipped', JSON.stringify((sup.graph?.nodes || []).map((n) => n.id + ':' + n.status)))
-  await call('cad_studio_features', { model: gModel, action: 'suppress', id: 'f3', value: false })
+  await call('cad_studio_edit', { model: gModel, action: 'suppress', id: 'f3', value: false })
 
   // schema 2 on disk: graph is the canonical store, features is the mirror.
   const rawDoc = JSON.parse(readFileSync(join(gMade.dir, gModel + '.json'), 'utf8'))
   ok('doc is written as schema 2 with a graph', rawDoc.schema === 2 && Array.isArray(rawDoc.graph?.nodes) && rawDoc.graph.nodes.length === 3, JSON.stringify({ schema: rawDoc.schema, nodes: rawDoc.graph?.nodes?.length }))
 
   const scriptDoc = await call('cad_studio_doc', { action: 'create', name: 'harness_脚本', script: 'import Part\nscene = Part.makeBox(10,10,10)' })
-  const wrong = await call('cad_studio_features', { model: 'harness_脚本', action: 'list' })
+  const wrong = await call('cad_studio_edit', { model: 'harness_脚本', action: 'list' })
   ok('feature tool rejects a script document', wrong.ok === false && /脚本模型/.test(String(wrong.error)), String(wrong.error).slice(0, 40))
   await call('cad_studio_doc', { action: 'delete', name: 'harness_脚本' })
   await call('cad_studio_doc', { action: 'delete', name: model })
@@ -599,7 +599,7 @@ endsolid t
 
 // ---- 7j5. declarative features (common jobs without Python) -------------
 {
-  const feat = await call('cad_studio_feature', {
+  const feat = await call('cad_studio_build', {
     ops: [
       { kind: 'box', size: [60, 40, 20] },
       { kind: 'cut', with: { kind: 'cylinder', r: 8, h: 40, at: [30, 20, -10], axis: [0, 0, 1] } },
@@ -608,14 +608,14 @@ endsolid t
   })
   ok('feature builds and publishes', feat.ok === true && /^scene-\d+$/.test(String(feat.sceneId)), JSON.stringify({ ok: feat.ok, err: feat.error, vol: feat.volume }))
   ok('feature volume = box minus through hole', near(feat.volume, 48000 - Math.PI * 64 * 20, 80), String(feat.volume))
-  const rounded = await call('cad_studio_feature', {
+  const rounded = await call('cad_studio_build', {
     ops: [{ kind: 'box', size: [60, 40, 20] }, { kind: 'fillet', r: 2 }],
     title: 'harness_fillet',
   })
   ok('feature fillet shaves volume', rounded.ok === true && rounded.volume < 48000 && rounded.volume > 47000, JSON.stringify({ ok: rounded.ok, vol: rounded.volume, err: rounded.error }))
-  const bad = await call('cad_studio_feature', { ops: [{ kind: 'nope' }] })
+  const bad = await call('cad_studio_build', { ops: [{ kind: 'nope' }] })
   ok('feature rejects an unknown kind', bad.ok === false && /不支持的特征/.test(String(bad.error)), String(bad.error).slice(0, 40))
-  const empty = await call('cad_studio_feature', { ops: [] })
+  const empty = await call('cad_studio_build', { ops: [] })
   ok('feature rejects empty ops', empty.ok === false, String(empty.error).slice(0, 40))
 }
 
@@ -857,7 +857,7 @@ endsolid t
   await call('cad_studio_doc', { action: 'delete', name: `${model}_bad` }).catch(() => {})
 
   // extrude in an arbitrary direction, from 3D points
-  const prism = await call('cad_studio_feature', {
+  const prism = await call('cad_studio_build', {
     ops: [
       { kind: 'extrude', points: [[0, 0, 0], [40, 0, 0], [0, 30, 0]], dir: [0, 0, 20] },
     ],
@@ -915,21 +915,21 @@ endsolid t
   const i0 = await call('cad_studio_doc', { action: 'create', name: iModel, kind: 'features', features: iFeats })
   ok('a fresh build computes every step', i0.cached === 0 && i0.computed === 3, JSON.stringify({ cached: i0.cached, computed: i0.computed }))
 
-  const iNoop = await call('cad_studio_features', { model: iModel, action: 'update', id: 'f1', feature: { params: { size: [120, 80, 16] } } })
+  const iNoop = await call('cad_studio_edit', { model: iModel, action: 'update', id: 'f1', feature: { params: { size: [120, 80, 16] } } })
   ok('an unchanged rebuild does not run the kernel', iNoop.revalidated === true && iNoop.computed === 0 && near(iNoop.volume, i0.volume, 0.001),
     JSON.stringify({ revalidated: iNoop.revalidated, computed: iNoop.computed }))
 
-  const iLast = await call('cad_studio_features', { model: iModel, action: 'update', id: 'f3', feature: { params: { r: 4 } } })
+  const iLast = await call('cad_studio_edit', { model: iModel, action: 'update', id: 'f3', feature: { params: { r: 4 } } })
   ok('editing the last feature resumes from a 2-step prefix', iLast.cached === 2 && iLast.computed === 1 && iLast.volume < i0.volume,
     JSON.stringify({ cached: iLast.cached, computed: iLast.computed, before: i0.volume, after: iLast.volume }))
 
-  const iFirst = await call('cad_studio_features', { model: iModel, action: 'update', id: 'f1', feature: { params: { size: [140, 80, 16] } } })
+  const iFirst = await call('cad_studio_edit', { model: iModel, action: 'update', id: 'f1', feature: { params: { size: [140, 80, 16] } } })
   ok('editing the first feature recomputes everything', iFirst.cached === 0 && iFirst.computed === 3 && iFirst.volume > iLast.volume,
     JSON.stringify({ cached: iFirst.cached, computed: iFirst.computed }))
 
   const iHash = await call('cad_studio_doc', { action: 'show', name: iModel })
   ok('the doc remembers the chain hash for the next no-op', typeof iHash.stats?.hash === 'string' && iHash.stats.hash.length === 16, String(iHash.stats?.hash))
-  const iAgain = await call('cad_studio_features', { model: iModel, action: 'update', id: 'f1', feature: { params: { size: [140, 80, 16] } } })
+  const iAgain = await call('cad_studio_edit', { model: iModel, action: 'update', id: 'f1', feature: { params: { size: [140, 80, 16] } } })
   ok('suppressing nothing still short-circuits', iAgain.revalidated === true, JSON.stringify({ revalidated: iAgain.revalidated }))
   await call('cad_studio_doc', { action: 'delete', name: iModel }).catch(() => {})
 
@@ -938,7 +938,7 @@ endsolid t
     const mkPart = async (name, size) => {
       // The feature tool returns the run result; the export path is the one we
       // asked for (it writes it through writeShapeFile).
-      await call('cad_studio_feature', { ops: [{ kind: 'box', size }], title: name, export: `${dir}/joint-${name}.step` })
+      await call('cad_studio_build', { ops: [{ kind: 'box', size }], title: name, export: `${dir}/joint-${name}.step` })
       return `${dir}/joint-${name}.step`
     }
     const base = await mkPart('jbase', [80, 60, 10])
@@ -974,9 +974,9 @@ endsolid t
     ok('expressions over vars build geometry', c1.evaluated === true && near(c1.volume, 76858.41, 1), String(c1.volume))
     ok('changing a var moves every dependent dimension', near(c2.volume, 147433.63, 1), String(c2.volume))
     ok('the document keeps its vars', shown.vars && shown.vars.w === 200 && shown.vars.d === 80, JSON.stringify(shown.vars))
-    const bad = await call('cad_studio_features', { model: m, action: 'add', feature: { kind: 'box', size: ['nope', 1, 1] } })
+    const bad = await call('cad_studio_edit', { model: m, action: 'add', feature: { kind: 'box', size: ['nope', 1, 1] } })
     ok('an undefined var never silently becomes 0', bad.ok === false && /size|变量/.test(String(bad.error)), String(bad.error).slice(0, 70))
-    const hostile = await call('cad_studio_features', { model: m, action: 'add', feature: { kind: 'box', size: ['__import__("os")', 1, 1] } })
+    const hostile = await call('cad_studio_edit', { model: m, action: 'add', feature: { kind: 'box', size: ['__import__("os")', 1, 1] } })
     ok('a non-arithmetic string is rejected, never evaluated', hostile.ok === false, String(hostile.error).slice(0, 60))
     await call('cad_studio_doc', { action: 'delete', name: m })
   }
@@ -997,7 +997,7 @@ endsolid t
     ok('at.ref follows the face it names', near(grew, 112000, 5), `${thin.volume} → ${thick.stats?.volume} (Δ${Math.round(grew)})`)
     ok('graph marks the anchored node', Boolean(thick.graph?.nodes?.some((n) => n.anchored)), JSON.stringify(thick.graph?.nodes?.map((n) => n.anchored)))
     ok('graph exposes the evaluation chain', (thick.graph?.nodes || []).every((n) => Array.isArray(n.dependsOn)), JSON.stringify(thick.graph?.nodes?.[1]?.dependsOn))
-    const miss = await call('cad_studio_features', { model: m, action: 'add', feature: { kind: 'cut', with: { kind: 'cylinder', r: 4, h: 8, at: { ref: { axis: 'Z', type: 'circle' } } } } })
+    const miss = await call('cad_studio_edit', { model: m, action: 'add', feature: { kind: 'cut', with: { kind: 'cylinder', r: 4, h: 8, at: { ref: { axis: 'Z', type: 'circle' } } } } })
     ok('a selector that matches nothing fails loudly', miss.evaluated === false && /没有选中任何面/.test(JSON.stringify(miss.errors || [])), JSON.stringify(miss.errors?.[0]?.message || '').slice(0, 80))
     await call('cad_studio_doc', { action: 'delete', name: m })
   }
@@ -1073,13 +1073,13 @@ endsolid t
       { id: 'd2', type: 'distance', a: 'g2', pa: 1, b: 'g2', pb: 2, value: h },
     ],
   })
-  const box = await call('cad_studio_feature', { ops: [{ kind: 'extrude', sketch: 'S1', h: 10 }], sketches: { S1: rect(80, 40) } })
+  const box = await call('cad_studio_build', { ops: [{ kind: 'extrude', sketch: 'S1', h: 10 }], sketches: { S1: rect(80, 40) } })
   ok('sketch: a constrained rectangle extrudes to w*h*h', box.ok === true && near(box.volume ?? 0, 32000, 1), `ok=${box.ok} volume=${Math.round(box.volume ?? 0)} err=${box.error ?? ''}`)
-  const wide = await call('cad_studio_feature', { ops: [{ kind: 'extrude', sketch: 'S1', h: 10 }], sketches: { S1: rect(120, 40) } })
+  const wide = await call('cad_studio_build', { ops: [{ kind: 'extrude', sketch: 'S1', h: 10 }], sketches: { S1: rect(120, 40) } })
   ok('sketch: changing one dimension drives the shape', wide.ok === true && near(wide.volume ?? 0, 48000, 1), `volume=${Math.round(wide.volume ?? 0)}`)
   const clash = rect(80, 40)
   clash.constraints.push({ id: 'd3', type: 'distance', a: 'g1', pa: 1, b: 'g1', pb: 2, value: 20 })
-  const bad = await call('cad_studio_feature', { ops: [{ kind: 'extrude', sketch: 'S1', h: 10 }], sketches: { S1: clash } })
+  const bad = await call('cad_studio_build', { ops: [{ kind: 'extrude', sketch: 'S1', h: 10 }], sketches: { S1: clash } })
   ok('sketch: contradictory dimensions fail loudly', bad.ok === false && /conflict|failed/i.test(String(bad.error ?? '')), String(bad.error ?? '').slice(0, 120))
 }
 
@@ -1103,13 +1103,13 @@ endsolid t
   }
   // Profile 10x10 centred at x=25, revolved about the in-plane Y axis:
   // area 100 x 2*pi*r(25) = 15707.96 mm3 (measured on 0.20.2).
-  const made = await call('cad_studio_feature', { ops: [{ kind: 'revolve', sketch: 'R1', origin: [0, 0, 0], axis: 'Y', angle: 360 }], sketches: { R1: ring } })
+  const made = await call('cad_studio_build', { ops: [{ kind: 'revolve', sketch: 'R1', origin: [0, 0, 0], axis: 'Y', angle: 360 }], sketches: { R1: ring } })
   ok('sketch: revolve about an in-plane axis yields a solid', made.ok === true && near(made.volume ?? 0, 15707.96, 1), `ok=${made.ok} vol=${made.volume} err=${String(made.error ?? '').slice(0, 80)}`)
 
-  const perp = await call('cad_studio_feature', { ops: [{ kind: 'revolve', sketch: 'R1', origin: [0, 0, 0], axis: 'Z', angle: 360 }], sketches: { R1: ring } })
+  const perp = await call('cad_studio_build', { ops: [{ kind: 'revolve', sketch: 'R1', origin: [0, 0, 0], axis: 'Z', angle: 360 }], sketches: { R1: ring } })
   ok('sketch: perpendicular axis is refused instead of silently giving 0 mm3', perp.ok === false && /零体积|零厚度|平面内/.test(String(perp.error ?? '')), `ok=${perp.ok} err=${String(perp.error ?? '').slice(0, 100)}`)
 
-  const noAxis = await call('cad_studio_feature', { ops: [{ kind: 'revolve', sketch: 'R1', angle: 360 }], sketches: { R1: ring } })
+  const noAxis = await call('cad_studio_build', { ops: [{ kind: 'revolve', sketch: 'R1', angle: 360 }], sketches: { R1: ring } })
   ok('sketch: revolve demands an explicit axis', noAxis.ok === false && /显式给 axis/.test(String(noAxis.error ?? '')), `ok=${noAxis.ok} err=${String(noAxis.error ?? '').slice(0, 90)}`)
 }
 
@@ -1117,17 +1117,17 @@ endsolid t
 {
   const plate = { ops: [{ kind: 'box', size: [60, 40, 20] },
     { kind: 'cut', with: { kind: 'hole', d: 10, at: [30, 20, 20] } }] }
-  const thru = await call('cad_studio_feature', plate)
+  const thru = await call('cad_studio_build', plate)
   // 48000 - pi*25*20 = 46429.20
   ok('hole: simple through hole subtracts a cylinder', thru.ok === true && near(thru.volume ?? 0, 46429.2, 1), `vol=${Math.round((thru.volume ?? 0) * 100) / 100} err=${thru.error ?? ''}`)
 
   const cb = { ops: [{ kind: 'box', size: [60, 40, 20] },
     { kind: 'cut', with: { kind: 'hole', d: 10, type: 'counterbore', cb_d: 16, cb_depth: 6, at: [30, 20, 20] } }] }
-  const cbore = await call('cad_studio_feature', cb)
+  const cbore = await call('cad_studio_build', cb)
   // 46429.20 - pi*(64-25)*6 = 45694.07
   ok('hole: counterbore adds the wider seat', cbore.ok === true && near(cbore.volume ?? 0, 45694.07, 2), `vol=${Math.round((cbore.volume ?? 0) * 100) / 100} err=${cbore.error ?? ''}`)
 
-  const bad = await call('cad_studio_feature', { ops: [{ kind: 'box', size: [10, 10, 10] }, { kind: 'cut', with: { kind: 'hole', at: [5, 5, 10] } }] })
+  const bad = await call('cad_studio_build', { ops: [{ kind: 'box', size: [10, 10, 10] }, { kind: 'cut', with: { kind: 'hole', at: [5, 5, 10] } }] })
   {
     const text = JSON.stringify(bad.errors ?? bad.error ?? '')
     ok('hole: missing diameter is refused with a readable message', (bad.ok === false || (bad.errors ?? []).length > 0) && /hole|直径|图元/.test(text), `ok=${bad.ok} errors=${text.slice(0, 120)}`)
@@ -1138,7 +1138,7 @@ endsolid t
 {
   const massDir = mkdtempSync(join(tmpdir(), 'cad-harness-mass-'))
   const path = join(massDir, 'mass.step')
-  await call('cad_studio_feature', { ops: [{ kind: 'box', size: [60, 40, 20] }], export: path })
+  await call('cad_studio_build', { ops: [{ kind: 'box', size: [60, 40, 20] }], export: path })
   const m = await call('cad_studio_measure', { source: path, density: 2.7 })
   // 48000 mm3 = 48 cm3, x2.7 g/cm3 = 129.6 g
   ok('measure: density turns volume into grams', m.ok === true && near(m.mass_g ?? 0, 129.6, 0.01), `mass=${m.mass_g} vol=${m.volume}`)
@@ -1150,7 +1150,7 @@ endsolid t
 {
   const secDir = mkdtempSync(join(tmpdir(), 'cad-harness-sec-'))
   const blk = join(secDir, 'blk.step')
-  await call('cad_studio_feature', { ops: [{ kind: 'box', size: [60, 40, 20] }], export: blk })
+  await call('cad_studio_build', { ops: [{ kind: 'box', size: [60, 40, 20] }], export: blk })
   const svg = join(secDir, 'cut.svg')
   const mid = await call('cad_studio_section', { source: blk, axis: 'Z', at: 10, target: svg })
   ok('section: area and perimeter of a 60x40 box', mid.ok === true && near(mid.area ?? 0, 2400, 0.5) && near(mid.perimeter ?? 0, 200, 0.5), `area=${mid.area} per=${mid.perimeter}`)
@@ -1210,7 +1210,7 @@ endsolid t
       { id: 'c7', type: 'horizontal', a: 'g3' }, { id: 'c8', type: 'vertical', a: 'g4' },
     ],
   }
-  const g = await call('cad_studio_feature', {
+  const g = await call('cad_studio_build', {
     ops: [
       { kind: 'cylinder', r: 30, h: 40 },
       { kind: 'cut', with: { kind: 'revolve', sketch: 'G1', axis: 'Y', origin: [0, 0, 20], angle: 360 } },
@@ -1224,7 +1224,7 @@ endsolid t
 {
   const chkDir = mkdtempSync(join(tmpdir(), 'cad-harness-chk-'))
   const boxPath = join(chkDir, 'box.step')
-  await call('cad_studio_feature', { ops: [{ kind: 'box', size: [60, 40, 20] }], export: boxPath })
+  await call('cad_studio_build', { ops: [{ kind: 'box', size: [60, 40, 20] }], export: boxPath })
   const good = await call('cad_studio_check', { source: boxPath })
   ok('check: a clean box reports no problems', good.ok === true && (good.problems ?? []).length === 0 && near(good.volume ?? 0, 48000, 1), `ok=${good.ok} vol=${good.volume} p=${JSON.stringify(good.problems ?? []).slice(0, 120)}`)
 
@@ -1240,7 +1240,7 @@ endsolid t
 {
   const mDir = mkdtempSync(join(tmpdir(), 'cad-harness-mesh-'))
   const src = join(mDir, 'box.step')
-  await call('cad_studio_feature', { ops: [{ kind: 'box', size: [60, 40, 20] }], export: src })
+  await call('cad_studio_build', { ops: [{ kind: 'box', size: [60, 40, 20] }], export: src })
   const stl = join(mDir, 'box.stl')
   const m = await call('cad_studio_mesh', { source: src, target: stl })
   ok('mesh: box meshes to 12 facets and writes an STL', m.ok === true && m.facets === 12 && existsSync(stl) && (m.bytes ?? 0) > 0, `facets=${m.facets} pts=${m.points} bytes=${m.bytes}`)
@@ -1280,13 +1280,13 @@ endsolid t
   const wider = await call('cad_studio_doc', { action: 'update', name: skName, sketches: { S1: rectSketch(120, 40) } })
   ok('document sketches: editing the sketch rebuilds the model', wider.ok === true && near(wider.volume ?? 0, 48000, 1), `ok=${wider.ok} vol=${wider.volume} err=${String(wider.error ?? '').slice(0, 90)}`)
 
-  const lofted = await call('cad_studio_feature', {
+  const lofted = await call('cad_studio_build', {
     ops: [{ kind: 'loft', sections: [{ sketch: 'A' }, { sketch: 'B', at: [0, 0, 40] }] }],
     sketches: { A: rectSketch(20, 20), B: rectSketch(20, 20) },
   })
   ok('loft: two sections 40 mm apart give a prism', lofted.ok === true && near(lofted.volume ?? 0, 16000, 2), `ok=${lofted.ok} vol=${lofted.volume} err=${String(lofted.error ?? '').slice(0, 90)}`)
 
-  const swept = await call('cad_studio_feature', {
+  const swept = await call('cad_studio_build', {
     ops: [{ kind: 'sweep', sketch: 'A', path: [[0, 0, 0], [0, 0, 30], [0, 30, 30], [0, 30, 60]] }],
     sketches: { A: rectSketch(20, 20) },
   })
@@ -1318,7 +1318,7 @@ endsolid t
       pin('c10', 1, 0), pin('c11', 2, 50),
     ],
   }
-  const eq = await call('cad_studio_feature', { ops: [{ kind: 'extrude', sketch: 'E1', h: 10 }], sketches: { E1: square } })
+  const eq = await call('cad_studio_build', { ops: [{ kind: 'extrude', sketch: 'E1', h: 10 }], sketches: { E1: square } })
   ok('sketch equal: equal(g1,g2) plus a pinned side gives 50x50x10', eq.ok === true && near(eq.volume ?? 0, 25000, 1), `ok=${eq.ok} vol=${eq.volume} err=${String(eq.error ?? '').slice(0, 90)}`)
 
   const tri = {
@@ -1338,7 +1338,7 @@ endsolid t
       pin('t6', 1, 0), pin('t7', 2, 80),
     ],
   }
-  const ang = await call('cad_studio_feature', { ops: [{ kind: 'extrude', sketch: 'T1', h: 10 }], sketches: { T1: tri } })
+  const ang = await call('cad_studio_build', { ops: [{ kind: 'extrude', sketch: 'T1', h: 10 }], sketches: { T1: tri } })
   ok('sketch angle: 60 deg constraint solves and passes its own re-measure', ang.ok === true && (ang.volume ?? 0) > 0, `ok=${ang.ok} vol=${ang.volume} err=${String(ang.error ?? '').slice(0, 100)}`)
 }
 
@@ -1572,7 +1572,7 @@ endsolid t
       { id: 'd2', type: 'distance', a: 'g2', pa: 1, b: 'g2', pb: 2, value: h },
     ],
   })
-  const drafted = await call('cad_studio_feature', {
+  const drafted = await call('cad_studio_build', {
     ops: [{ kind: 'extrude', sketch: 'S1', h: 20, draft: 3 }], sketches: { S1: rect(60, 40) },
   })
   // 60x40 shrinks to (60-2d)x(40-2d) with d = 20*tan(3deg) = 1.0478.
@@ -1581,11 +1581,11 @@ endsolid t
   const want = (20 * (2400 + a1 + Math.sqrt(2400 * a1))) / 3
   ok('draft: 拔模挤出体积符合截锥公式', drafted.ok === true && near(drafted.volume ?? 0, want, 2),
     `ok=${drafted.ok} got=${Math.round(drafted.volume ?? 0)} want=${Math.round(want)} err=${String(drafted.error ?? '').slice(0, 90)}`)
-  const straight = await call('cad_studio_feature', {
+  const straight = await call('cad_studio_build', {
     ops: [{ kind: 'extrude', sketch: 'S1', h: 20 }], sketches: { S1: rect(60, 40) },
   })
   ok('draft: 不给角度时仍是直壁', near(straight.volume ?? 0, 48000, 1), String(Math.round(straight.volume ?? 0)))
-  const tooMuch = await call('cad_studio_feature', {
+  const tooMuch = await call('cad_studio_build', {
     ops: [{ kind: 'extrude', sketch: 'S1', h: 20, draft: 60 }], sketches: { S1: rect(60, 40) },
   })
   ok('draft: 缩到没有面积时大声失败', tooMuch.ok === false, String(tooMuch.error ?? '').slice(0, 90))
@@ -1669,7 +1669,7 @@ endsolid t
   ok('ledger: revision starts at 1', rows0.rev === 1, String(rows0.rev))
 
   // A human edits through the panel route — same function, different door.
-  const base = await call('cad_studio_features', { model: name, action: 'list' })
+  const base = await call('cad_studio_edit', { model: name, action: 'list' })
   const baseId = base.features[0].id
   const panel = await post('/cad-studio/feature', {
     model: name,
@@ -1703,17 +1703,17 @@ endsolid t
   const rev2 = (await call('cad_studio_changes', { model: name })).rev
   ok('guard: the panel edit bumped the revision', rev2 > rev1, JSON.stringify({ rev1, rev2 }))
 
-  const refused = await call('cad_studio_features', {
+  const refused = await call('cad_studio_edit', {
     model: name, action: 'update', id: baseId, feature: { kind: 'box', params: { size: [50, 40, 20] } },
   })
   ok('guard: an unconfirmed write is refused instead of overwriting the human',
     refused.ok === false && refused.needsReview === true && refused.conflict && refused.conflict.rev === rev2 && refused.conflict.rows.length === 1,
     JSON.stringify(refused).slice(0, 400))
-  const untouched = await call('cad_studio_features', { model: name, action: 'list' })
+  const untouched = await call('cad_studio_edit', { model: name, action: 'list' })
   ok('guard: the refusal wrote nothing - the human geometry is still there',
     near(untouched.stats.volume, panelVolume, 1), JSON.stringify({ want: panelVolume, got: untouched.stats.volume }))
 
-  const allowed = await call('cad_studio_features', {
+  const allowed = await call('cad_studio_edit', {
     model: name, action: 'update', ifRev: rev2, id: baseId, feature: { kind: 'box', params: { size: [50, 40, 20] } },
   })
   ok('guard: ifRev=<the revision just seen> lets the write through',
@@ -1725,7 +1725,7 @@ endsolid t
   await post('/cad-studio/feature', {
     model: name, action: 'update', id: baseId, feature: { kind: 'box', params: { size: [90, 40, 20] } },
   })
-  const forced = await call('cad_studio_features', {
+  const forced = await call('cad_studio_edit', {
     model: name, action: 'update', force: true, id: baseId, feature: { kind: 'box', params: { size: [70, 40, 20] } },
   })
   ok('guard: force=true skips the review and says what it replaced',
@@ -2033,7 +2033,7 @@ endsolid t
   ok('issue#2: sheet svg is utf-8 with an xml declaration', svgText.startsWith('<?xml version="1.0" encoding="UTF-8"?>') && svgText.includes('安装板'), svgText.slice(0, 60))
   ok('issue#3: sheet keeps arcs as arcs (no A-command flattened to polylines)', !/d="M [^"]*L [^"]*L /.test(svgText) || svgText.includes(' A '), 'arcs were rewritten')
 
-  const draw = await call('cad_studio_drawing', { target: `${TMPROOT}/iss_plate_d.svg`, code: plate })
+  const draw = await call('cad_studio_sheet', { frame: false, target: `${TMPROOT}/iss_plate_d.svg`, code: plate })
   ok('issue#4: drawing front view is 100x10', JSON.stringify(draw.extents?.front) === '[100,10]', JSON.stringify(draw.extents))
   ok('issue#4: drawing right view is 60x10', JSON.stringify(draw.extents?.right) === '[60,10]', JSON.stringify(draw.extents))
   const dText = fs.readFileSync(`${TMPROOT}/iss_plate_d.svg`, 'utf8')
@@ -2252,7 +2252,7 @@ endsolid t
   const before = rows().length
   await call('cad_studio_measure', { source: wide })
   await call('cad_studio_check', { source: wide })
-  await call('cad_studio_drawing', { target: join(TMPROOT, 'harness_quiet.svg'), source: wide })
+  await call('cad_studio_sheet', { frame: false, target: join(TMPROOT, 'harness_quiet.svg'), source: wide })
   await call('cad_studio_sheet', { target: join(TMPROOT, 'harness_quiet2.svg'), source: wide })
   await call('cad_studio_export', { target: join(TMPROOT, 'harness_quiet3.step'), source: wide })
   ok('read-only tools publish nothing', rows().length === before, `${before} → ${rows().length}`)
@@ -2310,7 +2310,7 @@ endsolid t
   ok('issue6: check reads the assembly', chk.ok === true && Array.isArray(chk.solids) && chk.solids.length === 2, JSON.stringify({ ok: chk.ok, n: chk.solids?.length }))
   const sheet = await call('cad_studio_sheet', { assembly: asm.assembly, target: join(TMPROOT, 'harness_asm6_sheet.svg'), size: 'A3' })
   ok('issue6: sheet draws the assembly', sheet.ok === true && Array.isArray(sheet.views), JSON.stringify({ ok: sheet.ok, views: sheet.views, err: sheet.error }))
-  const draw = await call('cad_studio_drawing', { assembly: asm.assembly, target: join(TMPROOT, 'harness_asm6_draw.svg') })
+  const draw = await call('cad_studio_sheet', { frame: false, assembly: asm.assembly, target: join(TMPROOT, 'harness_asm6_draw.svg') })
   ok('issue6: drawing draws the assembly', draw.ok === true && Array.isArray(draw.views), JSON.stringify({ ok: draw.ok, views: draw.views, err: draw.error }))
 }
 
@@ -2566,6 +2566,53 @@ endsolid t
   ok('client offers a delete affordance per row', csrc.includes("'data-cad-scene-del'") && csrc.includes('/scenes/delete'), 'ui')
 }
 
+// ---- 8r. 0.45.0: drawing folded into sheet{frame:false}; spec; joint id; scene get
+{
+  const plate = `import Part
+s = Part.makeBox(100, 60, 10)
+for x in (20, 80):
+    for y in (20, 40):
+        s = s.cut(Part.makeCylinder(3, 10).translated(FreeCAD.Vector(x, y, 0)))
+scene = s`
+  const framed = await call('cad_studio_sheet', { target: join(TMPROOT, 's8r_framed.svg'), code: plate })
+  const plain = await call('cad_studio_sheet', { frame: false, target: join(TMPROOT, 's8r_plain.svg'), code: plate })
+  const framedSvg = framed.ok ? readFileSync(framed.path, 'utf8') : ''
+  const plainSvg = plain.ok ? readFileSync(plain.path, 'utf8') : ''
+  ok('8r sheet still draws a framed sheet by default', framed.ok === true && /图号|图幅/.test(framedSvg), String(framed.bytes))
+  ok('8r frame:false drops the frame and title block', plain.ok === true && !/图号|图幅|比例/.test(plainSvg), String(plain.bytes))
+  ok('8r frame:false still lays out the three views', JSON.stringify(plain.extents?.front) === '[100,10]' && JSON.stringify(plain.extents?.top) === '[100,60]', JSON.stringify(plain.extents))
+  ok('8r frame:false reserves no title-block space', plain.sheet_mm?.[1] < framed.sheet_mm?.[1] || plain.scale >= framed.scale, JSON.stringify({ plain: [plain.sheet_mm, plain.scale], framed: [framed.sheet_mm, framed.scale] }))
+
+  for (const stale of ['s8r_spec', 's8r_flat']) {
+    try { await call('cad_studio_doc', { action: 'delete', name: stale }) } catch {}
+  }
+  const bySpec = await call('cad_studio_doc', { action: 'create', name: 's8r_spec', spec: { kind: 'features', features: [{ kind: 'box', size: [10, 10, 10] }] } })
+  const byFlat = await call('cad_studio_doc', { action: 'create', name: 's8r_flat', kind: 'features', features: [{ kind: 'box', size: [10, 10, 10] }] })
+  const specShow = await call('cad_studio_doc', { action: 'show', name: 's8r_spec' })
+  const flatShow = await call('cad_studio_doc', { action: 'show', name: 's8r_flat' })
+  const specVol = Math.round(specShow.stats?.volume ?? 0)
+  const flatVol = Math.round(flatShow.stats?.volume ?? 0)
+  ok('8r doc spec is equivalent to the flat form', bySpec.ok === true && byFlat.ok === true && specVol === flatVol && specVol === 1000, JSON.stringify({ spec: specVol, flat: flatVol, okSpec: bySpec.ok, okFlat: byFlat.ok, errSpec: bySpec.error, errFlat: byFlat.error }))
+
+  const partA = await call('cad_studio_export', { code: 'import Part\nscene = Part.makeBox(20, 20, 5)', target: join(TMPROOT, 's8r_a.step') })
+  const partB = await call('cad_studio_export', { code: 'import Part\nscene = Part.makeBox(20, 20, 5)', target: join(TMPROOT, 's8r_b.step') })
+  const asm = await call('cad_studio_assembly', { title: 's8r_asm', parts: [{ name: 'a', path: partA.path }, { name: 'b', path: partB.path }], instances: [{ name: 'A', part: 'a', at: [0, 0, 0] }, { name: 'B', part: 'b', at: [0, 0, 10] }] })
+  const jointSet = await call('cad_studio_joint', { action: 'set', assembly: asm.assembly, id: 'j1', instance: 'B', type: 'linear', axis: [0, 0, 1], value: 0, min: -10, max: 10 })
+  const jointDrop = await call('cad_studio_joint', { action: 'remove', assembly: asm.assembly, id: 'j1' })
+  ok('8r joint remove accepts id', jointSet.ok === true && jointDrop.ok === true, JSON.stringify({ set: jointSet.ok, drop: jointDrop.ok, err: jointDrop.error }))
+  const jointAlias = await call('cad_studio_joint', { action: 'set', assembly: asm.assembly, joint: 'j2', instance: 'B', type: 'linear', axis: [0, 0, 1], value: 0 })
+  const jointAliasDrop = await call('cad_studio_joint', { action: 'remove', assembly: asm.assembly, joint: 'j2' })
+  ok('8r joint accepts the old `joint` alias', jointAlias.ok === true && jointAliasDrop.ok === true, JSON.stringify({ set: jointAlias.ok, drop: jointAliasDrop.ok }))
+
+  const got = await call('cad_studio_scene', { action: 'get', id: asm.sceneId })
+  const miss = await call('cad_studio_scene', { action: 'get', id: 'scene-99999' })
+  ok('8r scene get returns one row', got.ok === true && got.scene?.id === asm.sceneId, JSON.stringify(got).slice(0, 160))
+  ok('8r scene get misses loudly', miss.ok === false && miss.code === 'missing', JSON.stringify(miss).slice(0, 160))
+  for (const made of ['s8r_spec', 's8r_flat']) {
+    try { await call('cad_studio_doc', { action: 'delete', name: made }) } catch {}
+  }
+}
+
 // ---- 9. teardown --------------------------------------------------------
 for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [dispose warn]', e.message) } }
 // The persisted pointer must carry the same fields as a history row. It used
@@ -2596,7 +2643,7 @@ for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [di
     tools: { register: (d) => { reg.set(d.name, d); return () => {} } } }
   apply(c, { modelsDir: join(TMPROOT, 'schema-models') })
 
-  const assemTools = ['export', 'drawing', 'sheet', 'measure', 'check', 'unfold', 'mesh', 'section', 'drive', 'mate', 'explode', 'assembly']
+  const assemTools = ['export', 'sheet', 'measure', 'check', 'unfold', 'mesh', 'section', 'drive', 'mate', 'explode', 'assembly']
   const missing = assemTools.filter((t) => !Object.keys(reg.get('cad_studio_' + t)?.parameters?.properties ?? {}).includes('assembly'))
   ok('assembly is accepted wherever the implementation takes it', missing.length === 0, missing.join(' '))
 

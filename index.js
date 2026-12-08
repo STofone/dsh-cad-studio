@@ -2271,7 +2271,7 @@ def describe(path):
 
 /**
  * Python source for a declarative feature list. One emitter for both entry
- * points — the one-shot `cad_studio_feature` tool and every rebuild of a
+ * points — the one-shot `cad_studio_build` tool and every rebuild of a
  * `kind:'features'` model document — so a typed list and an edited-and-rebuilt
  * one cannot drift apart.
  */
@@ -3192,7 +3192,7 @@ __out = {
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'delete', 'rename', 'prune'], description: 'list (default) / delete / rename / prune (drop every row with no geometry).' },
+        action: { type: 'string', enum: ['list', 'get', 'delete', 'rename', 'prune'], description: 'list (default) / get one row by id / delete / rename / prune (drop every row with no geometry).' },
         id: { type: 'string', description: 'Scene id, e.g. scene-12. Required for delete and rename.' },
         ids: { type: 'array', items: { type: 'string' }, description: 'Delete several rows at once (a refit can leave a dozen); same as calling delete once per id.' },
         title: { type: 'string', description: 'New title (rename only).' },
@@ -3216,6 +3216,13 @@ __out = {
           stale: (r.triangles ?? 0) === 0 && (r.volume ?? 0) === 0,
         }))
         return { ok: true, scenes: rows.length, latest: bridge.latest ? bridge.latest.id : '', stale: rows.filter((r) => r.stale).map((r) => r.id), items: rows }
+      }
+      if (kind === 'get') {
+        const key = String(id ?? '').trim()
+        if (!key) return { ok: false, code: 'bad-input', error: 'get 需要 id（例如 scene-12）' }
+        const row = bridge.listSceneRows().find((r) => r.id === key)
+        if (!row) return { ok: false, code: 'missing', error: `没有 ${key} 这条记录` }
+        return { ok: true, scene: { ...row, stale: (row.triangles ?? 0) === 0 && (row.volume ?? 0) === 0 } }
       }
       if (kind === 'delete') {
         // One id keeps the old return shape ({removed: 'scene-3'}) so existing
@@ -3651,82 +3658,6 @@ else:
   })
 
   tool({
-    name: 'cad_studio_drawing',
-    description: 'Write a first-angle engineering drawing (top / front / right HLR views) as SVG. Give either `source` (STEP/IGES/BREP) or `code`.',
-    parameters: {
-      type: 'object',
-      properties: {
-        assembly: { type: 'string', description: 'Assembly id (asm-3) or unique title: instances use the solved joint/mate pose.' },
-        target: { type: 'string', description: 'Absolute .svg output path.' },
-        source: { type: 'string', description: 'Existing BRep model file (STEP/IGES/BREP).' },
-        code: { type: 'string', description: 'FreeCAD Python that binds `scene` or `export_shapes`.' },
-        model: { type: 'string', description: 'Saved document name to draw (a document under the model directory). Use this instead of source/code when the geometry already lives in a model.' },
-        views: { type: 'array', items: { type: 'string' }, description: 'Subset of ["top","front","right"] (default all three).' },
-        scale: { type: 'number', description: 'Drawing scale (default 1.0).' },
-      },
-        assembly: { type: 'string', description: 'An assembly id (asm-3) or its unique title: its instances are placed with the solved joint/mate pose, so the drawing matches what the panel shows.' },
-      required: ['target'],
-      additionalProperties: false,
-    },
-    output: {
-      schema: { type: 'object', properties: { ok: { type: 'boolean' }, path: { type: 'string' }, views: { type: 'array', items: { type: 'string' } } } },
-      render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
-    },
-    execute: async ({ target, source, code, model, assembly, views, scale }) => {
-      const srcInfo = await srcFrom({ source, code, model, assembly })
-      if (!srcInfo) return { ok: false, error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
-      if (srcInfo.error) return { ok: false, error: srcInfo.error }
-      const src = srcInfo.py
-      const wanted = Array.isArray(views) && views.length ? views : ['top', 'front', 'right']
-      const py = `${PRELUDE}
-${src}
-import os, re, TechDraw
-_scale = float(${Number(scale) || 1})
-_lw = 0.25 / max(_scale, 1e-6)
-if not _shapes:
-    __out = {"ok": False, "error": "nothing to draw: pass a source path or bind scene / export_shapes"}
-else:
-    _shape = _shapes[0] if len(_shapes) == 1 else Part.makeCompound(_shapes)
-    _bb = _shape.optimalBoundingBox()
-    _wanted = [v for v in ${JSON.stringify(wanted)} if v in _VIEW_DIRS] or ["top", "front", "right"]
-    _gap = 20.0
-    _ext = {}
-    for _v in _VIEW_DIRS:
-        _ext[_v] = _view_ext(_v, _bb)
-    _cells = {
-        "top": (0.0, 0.0),
-        "front": (0.0, _ext["top"][1] + _gap),
-        "right": (_ext["front"][0] + _gap, _ext["top"][1] + _gap),
-    }
-    _sheet_w = 2 * _gap + _scale * max([_cells[_v][0] + _ext[_v][0] for _v in _wanted] + [0.0])
-    _sheet_h = 2 * _gap + _scale * max([_cells[_v][1] + _ext[_v][1] for _v in _wanted] + [0.0])
-    _body = []
-    for _v in _wanted:
-        _px = _gap + _cells[_v][0] * _scale
-        _py = _gap + _cells[_v][1] * _scale
-        _frag = TechDraw.projectToSVG(_shape, FreeCAD.Vector(*_VIEW_DIRS[_v]))
-        # The fragment carries stroke-width="1.0" itself, which would override
-        # anything set on the wrapping group and print as a fat line once the
-        # view is scaled. Rewrite it so the line is 0.25 mm on paper.
-        _frag = re.sub('stroke-width="[^"]*"', 'stroke-width="%r"' % _lw, _frag)
-        _body.append('<g fill="none" stroke="#111" stroke-linejoin="round" stroke-linecap="round" '
-                     'transform="%s">%s</g>' % (_view_place(_v, _bb, _px, _py, _scale), _frag))
-    _svg = ('<?xml version="1.0" encoding="UTF-8"?>\\n'
-            '<svg xmlns="http://www.w3.org/2000/svg" width="%rmm" height="%rmm" viewBox="0 0 %r %r">'
-            '<rect width="100%%" height="100%%" fill="white"/>'
-            '<g stroke="#111" stroke-width="0.3" fill="none">%s</g></svg>'
-            ) % (_sheet_w, _sheet_h, _sheet_w, _sheet_h, "".join(_body))
-    os.makedirs(os.path.dirname(${JSON.stringify(target)}) or ".", exist_ok=True)
-    _write_text(${JSON.stringify(target)}, _svg)
-    __out = {"ok": True, "path": ${JSON.stringify(target)}, "bytes": os.path.getsize(${JSON.stringify(target)}),
-             "views": _wanted, "sheet_mm": [round(_sheet_w, 1), round(_sheet_h, 1)],
-             "extents": {_v: [round(_ext[_v][0], 2), round(_ext[_v][1], 2)] for _v in _wanted}}
-`
-      return bridge.run(py, { title: `drawing → ${target}`, publish: false, publishHint: false })
-    },
-  })
-
-  tool({
     name: 'cad_studio_sheet',
     description: 'Write a drawing sheet you can hand to a shop: sheet frame, title block, arranged HLR views (first- or third-angle), overall dimensions in mm, SVG (and optional DXF). Views are oriented to the usual convention (front = width x height, top = width x depth, right = depth x height) by measuring the projection basis instead of assuming it.',
     parameters: {
@@ -3744,7 +3675,8 @@ else:
         title: { type: 'string', description: 'Part name for the title block.' },
         number: { type: 'string', description: 'Drawing number for the title block.' },
         material: { type: 'string', description: 'Material text for the title block.' },
-        dims: { type: 'boolean', description: 'Draw overall dimension lines (default true).' },
+        frame: { type: 'boolean', description: 'Draw the sheet frame and title block (default true). false = a plain three-view drawing with no frame/title block (what cad_studio_drawing used to produce).' },
+        dims: { type: 'boolean', description: 'Draw overall dimension lines (default: true when frame is on, off when frame is off).' },
         dxf: { type: 'boolean', description: 'Also write a sidecar .dxf next to the SVG.' },
       },
         assembly: { type: 'string', description: 'An assembly id (asm-3) or its unique title: its instances are placed with the solved joint/mate pose, so the drawing matches what the panel shows.' },
@@ -3755,7 +3687,7 @@ else:
       schema: { type: 'object', properties: { ok: { type: 'boolean' }, path: { type: 'string' }, scale: { type: 'number' } } },
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
-    execute: async ({ target, source, code, model, assembly, size, projection, views, scale, title, number, material, dims, dxf }) => {
+    execute: async ({ target, source, code, model, assembly, size, projection, views, scale, title, number, material, frame, dims, dxf }) => {
       if (!target || extOf(target) !== 'svg') return { ok: false, error: 'target must be a .svg path' }
       const srcInfo = await srcFrom({ source, code, model, assembly })
       if (!srcInfo) return { ok: false, error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
@@ -3789,7 +3721,8 @@ else:
         __out = {"ok": False, "error": "无法为这些视图找到保持手性的投影方向：" + ", ".join(_missing)}
     else:
         _avail_w = _SW - 2 * _M
-        _avail_h = _SH - 2 * _M - _TBH - 6.0
+        _FRAME = bool(${frame === false ? 'False' : 'True'})
+        _avail_h = _SH - 2 * _M - ((_TBH + 6.0) if _FRAME else 0.0)
         _first = str(${JSON.stringify(String(projection || 'first').toLowerCase())}).lower() != "third"
 
         def _unit_cells():
@@ -3839,7 +3772,9 @@ else:
         _offy = _M + (_avail_h - (_maxy - _miny)) / 2.0 - _miny
 
         _views_svg = []; _dims_svg = []; _labels = []; _dim_list = []; _layout = []
-        _draw_dims = bool(${dims === false ? 'False' : 'True'})
+        _dims_flag = bool(${dims === false ? 'False' : 'True'})
+        _dims_default = ${dims === undefined ? 'True' : 'False'}
+        _draw_dims = (_FRAME if _dims_default else _dims_flag)
         for _v in _wanted:
             _vv = _views[_v]
             _bw, _bh = _vv["ext"]
@@ -3907,6 +3842,9 @@ else:
             _tb_x + 103.0, _tb_y + 31.4, str(${JSON.stringify(String(size || 'A3').toUpperCase())})))
         _tb.append('<text x="%r" y="%r" font-size="2.8" fill="#666" font-family="sans-serif">%s</text>' % (
             _tb_x + 103.0, _tb_y + 8.4, __import__("datetime").date.today().isoformat()))
+        if not _FRAME:
+            _frame = ""
+            _tb = []
         _svg = ('<?xml version="1.0" encoding="UTF-8"?>\\n' + '<svg xmlns="http://www.w3.org/2000/svg" width="%rmm" height="%rmm" viewBox="0 0 %r %r">'
                 '<rect width="100%%" height="100%%" fill="white"/>%s%s%s%s%s</svg>') % (
             _SW, _SH, _SW, _SH, _frame, "".join(_views_svg), "".join(_dims_svg), "".join(_labels), "".join(_tb))
@@ -3914,6 +3852,7 @@ else:
         _write_text(${JSON.stringify(target)}, _svg)
         __out = {"ok": True, "path": ${JSON.stringify(target)}, "bytes": os.path.getsize(${JSON.stringify(target)}),
                  "sheet_mm": [_SW, _SH], "scale": round(_scale, 4), "clipped": _clipped, "views": _wanted, "layout": _layout,
+                 "extents": {_v: [round(_views[_v]["ext"][0], 4), round(_views[_v]["ext"][1], 4)] for _v in _wanted},
                  "projection": "first" if _first else "third", "dimensions": _dim_list,
                  "directions": {v: list(_views[v]["dir"]) for v in _wanted}}
     if _clipped:
@@ -4548,8 +4487,8 @@ else:
   const FEATURE_KINDS = ['box', 'cylinder', 'sphere', 'cone', 'torus', 'hole', 'extrude', 'revolve', 'loft', 'sweep', 'fuse', 'cut', 'common', 'fillet', 'chamfer', 'shell', 'pattern_linear', 'pattern_circular', 'translate', 'rotate', 'mirror']
 
   tool({
-    name: 'cad_studio_feature',
-    description: `Build a part from declarative ops in one shot (no Python, no document), publish it and optionally export STEP. Op kinds are the same list cad_studio_features documents. Ops run in order: the first primitive starts the body, later ones fuse into it, and fillet/chamfer/shell/pattern/translate/rotate/mirror rewrite it.`,
+    name: 'cad_studio_build',
+    description: `Build a part from declarative ops in one shot (no Python, no document), publish it and optionally export STEP. Op kinds are the same list cad_studio_edit documents. Ops run in order: the first primitive starts the body, later ones fuse into it, and fillet/chamfer/shell/pattern/translate/rotate/mirror rewrite it.`,
     parameters: {
       type: 'object',
       properties: {
@@ -5067,7 +5006,7 @@ required: ['ops'],
       properties: {
         action: { type: 'string', enum: ['set', 'list', 'remove'], description: 'Default: set.' },
         assembly: { type: 'string', description: 'Assembly id (asm-1) or its label. Default: newest.' },
-        joint: { type: 'string', description: 'Joint id for remove.' },
+        joint: { type: 'string', description: 'Deprecated alias of `id` (kept for older prompts).' },
         instance: { type: 'string', description: 'Instance name the joint moves (set).' },
         type: { type: 'string', enum: ['revolute', 'linear', 'cylindrical', 'planar', 'ball'], description: 'Default: revolute. cylindrical rotates and holds a fixed slide; planar/ball drive one number too (documented limitation).' },
         axis: { type: 'array', items: { type: 'number' }, description: 'Rotation/slide axis in world space. Default [0,0,1] revolute / [1,0,0] linear.' },
@@ -5075,7 +5014,7 @@ required: ['ops'],
         value: { type: 'number', description: 'Current value in degrees (revolute) or mm (linear).' },
         min: { type: 'number', description: 'Lower end of the travel range: degrees for revolute, mm for linear. Driving clamps to it.' },
         max: { type: 'number', description: 'Upper end of the travel range (same unit as min).' },
-        id: { type: 'string', description: 'Joint id (default revolute-1 / linear-1).' },
+        id: { type: 'string', description: 'Joint id: set creates/uses this id (default revolute-1 / linear-1), remove picks the joint to drop. `joint` is accepted as an alias.' },
       },
       additionalProperties: false,
     },
@@ -5083,7 +5022,9 @@ required: ['ops'],
       schema: { type: 'object', properties: { ok: { type: 'boolean' }, assembly: { type: 'string' }, sceneId: { type: 'string' } } },
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
-    execute: async ({ action, assembly, joint, ...spec }) => {
+    execute: async ({ action, assembly, joint, id: idArg, ...spec }) => {
+      // One name for the joint: `id` (0.45.0). `joint` stays as an alias.
+      joint = joint ?? idArg
       let record
       try {
         record = findAssembly(assembly)
@@ -5104,7 +5045,7 @@ required: ['ops'],
       if (mode === 'remove') {
         const before = record.joints.length
         const editRm = bridge.beginAssemblyEdit(record, 'joint remove')
-        record.joints = record.joints.filter((j) => j.id !== joint && j !== joint)
+        record.joints = record.joints.filter((j) => j.id !== joint)
         if (record.joints.length === before) return { ok: false, error: `没有这个关节：${joint ?? '(未指定)'}` }
         const published = await bridge.republishAssembly(record)
         bridge.endAssemblyEdit(editRm, record)
@@ -5113,7 +5054,7 @@ required: ['ops'],
       const edit = bridge.beginAssemblyEdit(record, 'joint')
       let stored
       try {
-        stored = bridge.setJoint(record, { ...spec, id: spec.id })
+        stored = bridge.setJoint(record, { ...spec, id: joint ?? spec.id })
       } catch (error) {
         return { ok: false, error: String(error?.message ?? error) }
       }
@@ -5892,7 +5833,7 @@ except Exception:
 
   tool({
     name: 'cad_studio_doc',
-    description: 'Read and edit a parametric model document (actions: list, show, create, update, patch, revert, delete, rename, duplicate, move). A model stores its Python script plus a params dict; updating params rebuilds the same script, so a follow-up edit ("把高度改成 120") only changes one field instead of rewriting the model. With kind="features" the document is a declarative feature list instead, editable one feature at a time via cad_studio_features. The script sees the params as `P` (e.g. `h = P.get("高", 107)`) and must bind the shape to show to `scene`.',
+    description: 'Read and edit a parametric model document (actions: list, show, create, update, patch, revert, delete, rename, duplicate, move). A model stores its Python script plus a params dict; updating params rebuilds the same script, so a follow-up edit ("把高度改成 120") only changes one field instead of rewriting the model. With kind="features" the document is a declarative feature list instead, editable one feature at a time via cad_studio_edit. The script sees the params as `P` (e.g. `h = P.get("高", 107)`) and must bind the shape to show to `scene`.',
     parameters: {
       type: 'object',
       properties: {
@@ -5901,10 +5842,11 @@ except Exception:
         name: { type: 'string', description: 'Model name (中英文/数字/下划线/连字符).' },
         script: { type: 'string', description: 'FreeCAD Python source; reads params from `P`, binds the result to `scene`. Required for create unless kind is "features" or `from` is given.' },
         from: { type: 'string', description: 'create-only: import an existing STEP/IGES/BREP file as a script model. The generated script binds `scene` to that shape and the path is kept in params.source, so updates and exports keep working; feature-ise it later by rebuilding it as a feature list.' },
-        kind: { type: 'string', enum: ['script', 'features'], description: 'script (default): a Python script + params. features: a declarative feature list you can edit one feature at a time (see cad_studio_features).' },
+        kind: { type: 'string', enum: ['script', 'features'], description: 'script (default): a Python script + params. features: a declarative feature list you can edit one feature at a time (see cad_studio_edit).' },
         features: { type: 'array', items: { type: 'object' }, description: 'For kind="features": the initial feature list, each {kind, label?, params?} (flat params such as {kind:"box", size:[60,40,20]} also work).' },
         paramMeta: { type: 'object', description: 'Optional per-parameter documentation, e.g. {"高": {description: "托底到顶面的高度", unit: "mm"}}. Keys must be existing params; set a key to null to drop it. On update it is merged like params.' },
         params: { type: 'object', description: 'Parameter dict. On update these are merged into the existing params (set a key to null to delete it).' },
+        spec: { type: 'object', description: 'Model content in one object for create/update: {script?, kind?, features?, sketches?, params?, paramMeta?, from?}. Same fields as the flat ones above; anything here wins over the flat form.' },
         note: { type: 'string', description: 'What this revision changed (kept in history).' },
         find: { type: 'string', description: 'For action="patch": the exact snippet to replace. Must match exactly once, or the call is refused with the hit count (0 = the snippet is not in the current script, >1 = make it longer).' },
         replace: { type: 'string', description: 'For action="patch": the replacement text (may be empty to delete the snippet).' },
@@ -5926,7 +5868,9 @@ except Exception:
     execute: async (args, exec) => {
       try {
         const dir = modelsDirFor(exec)
-        const out = await runDocAction(args, dir)
+        // `spec` is the grouped form of the model content; flat keys still work.
+        const spec = args && typeof args.spec === 'object' && args.spec ? args.spec : null
+        const out = await runDocAction(spec ? { ...args, ...spec } : args, dir)
         if (args && typeof args.export === 'string' && args.export && args.name) {
           // A feature model is the source of truth; the STEP is a product. Do it
           // here so the caller never has to copy the emitter to their side.
@@ -6329,7 +6273,7 @@ except Exception:
   })
 
   tool({
-    name: 'cad_studio_features',
+    name: 'cad_studio_edit',
     description: `Edit a feature-list model one feature at a time (the "边画边改" path): change one feature's parameters and the whole list is re-derived in ~0.2–0.6 s. Actions: list / add / update / remove / move / toggle (alias suppress) / tip / undo / redo / sketch (edit one document sketch and rebuild). Feature kinds: ${FEATURE_KINDS.join(', ')}. A feature is {kind, label?, params} — params hold that kind's fields (box: size:[dx,dy,dz], at?; cylinder: r,h,at?,axis?; cut/fuse/common: with:<primitive>; fillet: r; chamfer: d; shell: t,open?; pattern_linear: delta,count; rotate: axis?,at?,deg; mirror: normal?,at?). Flat form ({kind:'box', size:[…]}) is accepted too.`,
     parameters: {
       type: 'object',
@@ -6453,7 +6397,7 @@ __out = {"ok": True, "exported": ${JSON.stringify(target)}, "volume": round(scen
       if (action === 'patch') {
         const doc0 = await readModel(args.name, dir)
         if (!doc0.script) {
-          return { ok: false, code: 'bad-input', error: `${doc0.name} 是特征文档，没有脚本可 patch；用 cad_studio_features 改特征` }
+          return { ok: false, code: 'bad-input', error: `${doc0.name} 是特征文档，没有脚本可 patch；用 cad_studio_edit 改特征` }
         }
         const list = Array.isArray(args.patches) ? args.patches : [{ find: args.find, replace: args.replace }]
         let next = String(doc0.script)

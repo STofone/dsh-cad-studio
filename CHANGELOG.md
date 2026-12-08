@@ -1,7 +1,17 @@
 ## [Unreleased]
 
+### Breaking（0.45.0）
+
+- **工具改名**：`cad_studio_feature` → `cad_studio_build`、`cad_studio_features` → `cad_studio_edit`。旧名字不再注册；参数不变。
+- **`cad_studio_drawing` 移除**：它出的是「无图框三视图」，现在用 `cad_studio_sheet {frame:false}`（同一套投影/比例/`extents`）。`sheet` 因此多了 `frame`（默认 `true`）。
+- **`cad_studio_doc` 收口到 `spec`**：模型内容可以整包放进 `spec`（`{script?, kind?, features?, sketches?, params?, paramMeta?, from?}`），平铺参数仍可用，冲突时 `spec` 胜。
+- **`cad_studio_joint` 统一用 `id`**：`joint` 保留为别名（旧调用不破）。
+- **`cad_studio_scene` 新增 `action:"get"`**：按 id 取一行（带 `stale`），未命中返回 `{ok:false, code:"missing"}`。
+
+### 工具签名（0.44.5，已合入未发版）
+
 - 工具签名（未发版）：`assembly` 之前只在 8+3 个工具的 `execute` 里被读取、却**没有出现在 schema**，宿主做参数校验时会被丢掉——「装配直接进导出/检查/测量/出图」在真实调用路径上其实不生效（测试直接调 `execute()` 所以全绿）。现已补进 11 个 schema，并加回归。
-- 补齐/修正：`cad_studio_features.action` 空描述、`cad_studio_setup` 仍说「装完会重新探测」（0.39 起是异步 `status`）、`joint.min/max`、`mate.type`、`drive/mate/explode.assembly` 无说明；`cad_studio_feature` 的描述不再重复枚举 op 种类（与 `features` 重复 200 余字）。
+- 补齐/修正：`cad_studio_edit.action` 空描述、`cad_studio_setup` 仍说「装完会重新探测」（0.39 起是异步 `status`）、`joint.min/max`、`mate.type`、`drive/mate/explode.assembly` 无说明；`cad_studio_feature` 的描述不再重复枚举 op 种类（与 `features` 重复 200 余字）。
 
 # 更新日志
 
