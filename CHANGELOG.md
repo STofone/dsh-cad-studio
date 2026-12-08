@@ -1,3 +1,8 @@
+## [Unreleased]
+
+- 工具签名（未发版）：`assembly` 之前只在 8+3 个工具的 `execute` 里被读取、却**没有出现在 schema**，宿主做参数校验时会被丢掉——「装配直接进导出/检查/测量/出图」在真实调用路径上其实不生效（测试直接调 `execute()` 所以全绿）。现已补进 11 个 schema，并加回归。
+- 补齐/修正：`cad_studio_features.action` 空描述、`cad_studio_setup` 仍说「装完会重新探测」（0.39 起是异步 `status`）、`joint.min/max`、`mate.type`、`drive/mate/explode.assembly` 无说明；`cad_studio_feature` 的描述不再重复枚举 op 种类（与 `features` 重复 200 余字）。
+
 # 更新日志
 
 只记「用户能感觉到」的变化。每条后面括号里是它关掉的 issue / PR。

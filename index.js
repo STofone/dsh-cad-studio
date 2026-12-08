@@ -3263,7 +3263,7 @@ __out = {
 
   tool({
     name: 'cad_studio_setup',
-    description: 'Check whether freecadcmd is installed and, when it is missing, install FreeCAD through the system package manager (apt/dnf/pacman/brew on Linux/macOS, winget/choco on Windows). action=check reports binary, version, package manager and the exact command; action=install runs it (needs root on apt) and re-probes afterwards.',
+    description: 'Check whether freecadcmd is installed and, when it is missing, install FreeCAD through the system package manager (apt/dnf/pacman/brew on Linux/macOS, winget/choco on Windows). action=check reports binary, version, package manager and the exact command; action=install starts the installer in the background and returns at once (needs root on apt); action=status reports progress and the tail of the installer output.',
     parameters: {
       type: 'object',
       properties: {
@@ -3581,6 +3581,7 @@ else:
     parameters: {
       type: 'object',
       properties: {
+        assembly: { type: 'string', description: 'Assembly id (asm-3) or unique title: instances use the solved joint/mate pose.' },
         target: { type: 'string', description: 'Absolute output path; the extension picks the format (.step/.stp/.brep/.iges/.igs/.stl).' },
         source: { type: 'string', description: 'Existing model file to export (STEP/IGES/BREP/STL).' },
         code: { type: 'string', description: 'FreeCAD Python that produces the geometry; bind `scene` or `export_shapes`.' },
@@ -3655,6 +3656,7 @@ else:
     parameters: {
       type: 'object',
       properties: {
+        assembly: { type: 'string', description: 'Assembly id (asm-3) or unique title: instances use the solved joint/mate pose.' },
         target: { type: 'string', description: 'Absolute .svg output path.' },
         source: { type: 'string', description: 'Existing BRep model file (STEP/IGES/BREP).' },
         code: { type: 'string', description: 'FreeCAD Python that binds `scene` or `export_shapes`.' },
@@ -3730,6 +3732,7 @@ else:
     parameters: {
       type: 'object',
       properties: {
+        assembly: { type: 'string', description: 'Assembly id (asm-3) or unique title: instances use the solved joint/mate pose.' },
         target: { type: 'string', description: 'Absolute .svg output path.' },
         source: { type: 'string', description: 'Existing BRep model file (STEP/IGES/BREP).' },
         code: { type: 'string', description: 'FreeCAD Python that binds `scene` or `export_shapes`.' },
@@ -3950,6 +3953,7 @@ __out = {"ok": True, "path": _side, "bytes": os.path.getsize(_side)}
     parameters: {
       type: 'object',
       properties: {
+        assembly: { type: 'string', description: 'Assembly id (asm-3) or unique title: instances use the solved joint/mate pose.' },
         source: { type: 'string', description: 'Existing model file (STEP/IGES/BREP/STL).' },
         code: { type: 'string', description: 'FreeCAD Python that binds `scene` or `export_shapes`.' },
         model: { type: 'string', description: 'Saved document name (measure the geometry without exporting a file first).' },
@@ -4007,6 +4011,7 @@ ${pair ? `    __out["distance"] = round((FreeCAD.Vector(${JSON.stringify(from)})
     parameters: {
       type: 'object',
       properties: {
+        assembly: { type: 'string', description: 'Assembly id (asm-3) or unique title: instances use the solved joint/mate pose.' },
         source: { type: 'string', description: 'Existing model file (STEP/IGES/BREP/STL).' },
         code: { type: 'string', description: 'FreeCAD Python that binds `scene` or `export_shapes`.' },
         model: { type: 'string', description: 'Saved document name (check the geometry without exporting a file first).' },
@@ -4084,6 +4089,7 @@ __out = {
     parameters: {
       type: 'object',
       properties: {
+        assembly: { type: 'string', description: 'Assembly id (asm-3) or unique title: instances use the solved joint/mate pose.' },
         source: { type: 'string', description: 'Existing model file (STEP/IGES/BREP).' },
         code: { type: 'string', description: 'FreeCAD Python that binds `scene` or `export_shapes`.' },
         model: { type: 'string', description: 'Saved document name.' },
@@ -4324,6 +4330,7 @@ __out = _out
     parameters: {
       type: 'object',
       properties: {
+        assembly: { type: 'string', description: 'Assembly id (asm-3) or unique title: instances use the solved joint/mate pose.' },
         source: { type: 'string', description: 'Existing model file (STEP/IGES/BREP/STL).' },
         code: { type: 'string', description: 'FreeCAD Python that binds `scene` or `export_shapes`.' },
         target: { type: 'string', description: 'Write the STL here (absolute path).' },
@@ -4403,6 +4410,7 @@ else:
     parameters: {
       type: 'object',
       properties: {
+        assembly: { type: 'string', description: 'Assembly id (asm-3) or unique title: instances use the solved joint/mate pose.' },
         source: { type: 'string', description: 'Existing model file (STEP/IGES/BREP/STL).' },
         code: { type: 'string', description: 'FreeCAD Python that binds `scene` or `export_shapes`.' },
         axis: { type: 'string', enum: ['X', 'Y', 'Z'], description: 'Plane normal axis (default Z).' },
@@ -4541,7 +4549,7 @@ else:
 
   tool({
     name: 'cad_studio_feature',
-    description: `Build a part from a list of declarative ops (no Python needed), publish it and optionally export STEP. Kinds: ${FEATURE_KINDS.join(', ')}. Ops run in order; the first primitive starts the body, later ones fuse into it, and fillet/chamfer/shell/pattern/translate/rotate/mirror rewrite it.`,
+    description: `Build a part from declarative ops in one shot (no Python, no document), publish it and optionally export STEP. Op kinds are the same list cad_studio_features documents. Ops run in order: the first primitive starts the body, later ones fuse into it, and fillet/chamfer/shell/pattern/translate/rotate/mirror rewrite it.`,
     parameters: {
       type: 'object',
       properties: {
@@ -5065,8 +5073,8 @@ required: ['ops'],
         axis: { type: 'array', items: { type: 'number' }, description: 'Rotation/slide axis in world space. Default [0,0,1] revolute / [1,0,0] linear.' },
         origin: { type: 'array', items: { type: 'number' }, description: 'Point the rotation axis passes through. Default: the instance centre.' },
         value: { type: 'number', description: 'Current value in degrees (revolute) or mm (linear).' },
-        min: { type: 'number' },
-        max: { type: 'number' },
+        min: { type: 'number', description: 'Lower end of the travel range: degrees for revolute, mm for linear. Driving clamps to it.' },
+        max: { type: 'number', description: 'Upper end of the travel range (same unit as min).' },
         id: { type: 'string', description: 'Joint id (default revolute-1 / linear-1).' },
       },
       additionalProperties: false,
@@ -5127,7 +5135,7 @@ required: ['ops'],
     parameters: {
       type: 'object',
       properties: {
-        assembly: { type: 'string' },
+        assembly: { type: 'string', description: 'Assembly id (asm-3) or unique title: instances use the solved joint/mate pose.' },
         joint: { type: 'string', description: 'Joint id. Default: the assembly\'s first joint.' },
         value: { type: 'number', description: 'New value (clamped to the joint range).' },
       },
@@ -5178,10 +5186,10 @@ required: ['ops'],
     parameters: {
       type: 'object',
       properties: {
-        assembly: { type: 'string' },
+        assembly: { type: 'string', description: 'Assembly id (asm-3) or unique title: instances use the solved joint/mate pose.' },
         action: { type: 'string', enum: ['set', 'list', 'remove'], description: 'Default: set.' },
         id: { type: 'string', description: 'Mate id (remove / replace). Default: mate-<n>.' },
-        type: { type: 'string', enum: ['concentric', 'flush', 'distance'] },
+        type: { type: 'string', enum: ['concentric', 'flush', 'distance'], description: 'concentric: make two axes collinear (offset = axial gap). flush: two faces touch. distance: faces hold `offset` apart along the axis.' },
         a: { type: 'string', description: 'Instance name that moves.' },
         b: { type: 'string', description: 'Instance name that stays put.' },
         axis: { type: 'array', items: { type: 'number' }, description: 'Mate axis. Default [0,0,1].' },
@@ -5246,7 +5254,7 @@ required: ['ops'],
     parameters: {
       type: 'object',
       properties: {
-        assembly: { type: 'string' },
+        assembly: { type: 'string', description: 'Assembly id (asm-3) or unique title: instances use the solved joint/mate pose.' },
         factor: { type: 'number', description: '0 assembled … 4 fully exploded. Default 1.' },
       },
       additionalProperties: false,
@@ -5884,7 +5892,7 @@ except Exception:
 
   tool({
     name: 'cad_studio_doc',
-    description: 'Create/read/update a parametric model document. A model stores its Python script plus a params dict; updating params rebuilds the same script, so a follow-up edit ("把高度改成 120") only changes one field instead of rewriting the model. With kind="features" the document is a declarative feature list instead, editable one feature at a time via cad_studio_features. The script sees the params as `P` (e.g. `h = P.get("高", 107)`) and must bind the shape to show to `scene`.',
+    description: 'Read and edit a parametric model document (actions: list, show, create, update, patch, revert, delete, rename, duplicate, move). A model stores its Python script plus a params dict; updating params rebuilds the same script, so a follow-up edit ("把高度改成 120") only changes one field instead of rewriting the model. With kind="features" the document is a declarative feature list instead, editable one feature at a time via cad_studio_features. The script sees the params as `P` (e.g. `h = P.get("高", 107)`) and must bind the shape to show to `scene`.',
     parameters: {
       type: 'object',
       properties: {
@@ -6327,7 +6335,7 @@ except Exception:
       type: 'object',
       properties: {
         model: { type: 'string', description: 'Feature-list model name (created with cad_studio_doc kind="features").' },
-        action: { type: 'string', enum: ['list', 'add', 'update', 'remove', 'move', 'toggle', 'suppress', 'tip', 'undo', 'redo', 'sketch'] },
+        action: { type: 'string', enum: ['list', 'add', 'update', 'remove', 'move', 'toggle', 'suppress', 'tip', 'undo', 'redo', 'sketch'], description: 'list: the table plus per-node errors. add: append `feature`. update: change fields of `feature.id`. remove/move: reposition by id (`to` = 0-based index). toggle/suppress: hide a feature without deleting it. tip: set the last evaluated feature. undo/redo: the document\'s own history. sketch: replace/remove one sketch (`sketch`).' },
         sketch: {
           type: 'object',
           description: 'With action:"sketch": {name, def:{geometry:[…],constraints:[…]}} replaces one sketch, {name, remove:true} deletes it. The document is rebuilt immediately; a constraint the solver cannot meet rolls the sketch back.',
