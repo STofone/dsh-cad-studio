@@ -2614,6 +2614,59 @@ scene = s`
 }
 
 // ---- 9. teardown --------------------------------------------------------
+// ---- 8s. issue #34: an assembly reports its own volume, and an unknown op
+// names the closest correct spelling instead of only echoing the wrong one.
+{
+  const dir = mkdtempSync(join(tmpdir(), 'cad-harness-vol-'))
+  const mk = async (name, code) => {
+    const target = `${dir}/${name}.step`
+    const made = await call('cad_studio_export', { target, code })
+    ok(`assembly volume: ${name} exported`, made.ok === true, JSON.stringify({ bytes: made.bytes }))
+    return { name, path: target }
+  }
+  const block = await mk('block', 'import Part\nscene = Part.makeBox(10, 10, 10)')
+  const pin = await mk('pin', 'import Part\nscene = Part.makeCylinder(2, 10)')
+
+  const asm = await call('cad_studio_assembly', {
+    parts: [block, pin],
+    instances: [
+      { name: 'b1', part: 'block', at: [0, 0, 0] },
+      { name: 'p1', part: 'pin', at: [20, 0, 0] },
+      { name: 'p2', part: 'pin', at: [40, 0, 0] },
+    ],
+    measure: true,
+    title: 'harness_assembly_volume',
+  })
+  const want = 1000 + 2 * 125.664
+  ok('assembly: totalVolume matches the parts it placed', asm.ok === true && near(asm.totalVolume, want, 0.05),
+    JSON.stringify({ total: asm.totalVolume, want: Math.round(want * 1000) / 1000 }))
+  ok('assembly: partCount is the part list length', asm.partCount === 2 && Array.isArray(asm.partVolumes) && asm.partVolumes.length === 2,
+    JSON.stringify({ partCount: asm.partCount, rows: asm.partVolumes?.length }))
+  // partVolumes is per *part*; totalVolume counts every placement, so a part
+  // used twice contributes twice to the total.
+  const summed = (asm.partVolumes || []).reduce((a, r) => a + r.volume * r.instances.length, 0)
+  ok('assembly: partVolumes x instances add up to totalVolume', near(summed, asm.totalVolume, 0.01) && near(summed, want, 0.05),
+    JSON.stringify({ summed: Math.round(summed * 1000) / 1000, total: asm.totalVolume }))
+  const byName = new Map((asm.partVolumes || []).map((r) => [r.name, r]))
+  ok('assembly: each part lists the instances built from it',
+    JSON.stringify(byName.get('pin')?.instances) === JSON.stringify(['p1', 'p2']) &&
+    JSON.stringify(byName.get('block')?.instances) === JSON.stringify(['b1']),
+    JSON.stringify((asm.partVolumes || []).map((r) => [r.name, r.instances])))
+  ok('assembly: measure agrees with the new total', near(asm.measure?.totalVolume, asm.totalVolume, 0.001),
+    JSON.stringify({ measure: asm.measure?.totalVolume, total: asm.totalVolume }))
+
+  const bad = await call('cad_studio_build', { model: 's8s_unknown_op', ops: [{ kind: 'box', size: [1, 1, 1] }, { kind: 'hole', r: 0.4, depth: 1 }] })
+  const said = JSON.stringify(bad.errors ?? bad)
+  ok('unknown op hint: a bare hole names the cut.with spelling', said.includes("with:{kind:'hole'"),
+    said.slice(said.indexOf('hole'), said.indexOf('hole') + 90))
+
+  // Leave a document scene as the newest one: the pointer check below reads
+  // state.json after every tool is disposed and expects `latest.docKey`.
+  const doc = await call('cad_studio_doc', { action: 'create', name: 's8s_pointer', kind: 'features',
+    features: [{ kind: 'box', size: [2, 2, 2] }] })
+  ok('issue #34 block leaves a document scene last', doc.ok === true, JSON.stringify({ ok: doc.ok, error: doc.error }))
+}
+
 for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [dispose warn]', e.message) } }
 // The persisted pointer must carry the same fields as a history row. It used
 // to be a trimmed {id,title,at}, so `latest.docKey` was undefined and the panel
@@ -2656,6 +2709,7 @@ for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [di
   const noOut = [...reg].filter(([, d]) => !d.output?.schema).map(([n]) => n)
   ok('every tool declares its output schema', noOut.length === 0, noOut.join(' '))
 }
+
 
 ok('all tools unregistered on dispose', tools.size === 0, [...tools.keys()].join(','))
 
