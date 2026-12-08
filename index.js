@@ -6523,17 +6523,49 @@ __out = {"ok": True, "exported": ${JSON.stringify(target)}, "volume": round(scen
         // `from` turns a file into a document instead of a one-shot scene: the
         // shape is re-read on every rebuild, so params/notes/undo still apply and
         // a later feature rebuild can replace the import step.
+        // STL is a mesh, not a BREP: 0.20's Import/Part.Shape().read refuses it
+        // ("no supported file format") and there is no MeshPart.meshToShape here,
+        // so the triangles are turned into faces and sewn into one shell. A
+        // closed, valid shell is cast to a solid; an open mesh stays a shell and
+        // is imported for inspection rather than pretended to be a solid.
+        const isStl = /\.stl$/i.test(String(fromPath ?? ''))
+        const stlScript = [
+          'import Part, Mesh',
+          'from FreeCAD import Vector',
+          '_m = Mesh.Mesh(P["source"])',
+          '_faces = []',
+          '_skipped = 0',
+          'for _f in _m.Facets:',
+          '    _p = [Vector(*_f.Points[i]) for i in range(3)]',
+          '    try:',
+          '        _faces.append(Part.Face(Part.makePolygon(_p + [_p[0]])))',
+          '    except Exception:',
+          '        _skipped += 1',
+          '_shell = Part.Shell(_faces)',
+          '_shape = _shell',
+          '_as = "shell"',
+          'if _shell.isClosed():',
+          '    try:',
+          '        _solid = Part.Solid(_shell)',
+          '        if _solid.isValid():',
+          '            _shape = _solid',
+          '            _as = "solid"',
+          '    except Exception:',
+          '        pass',
+          'print("stl: facets %d, faces %d, skipped %d, imported as %s" % (len(_m.Facets), len(_faces), _skipped, _as))',
+          'scene = _shape',
+        ].join('\n')
         const doc = {
           name: key,
           kind: 'script',
           script: fromPath
-            ? ['import Part', '_shape = Part.Shape()', '_shape.read(P["source"])', 'scene = _shape'].join('\n')
+            ? (isStl ? stlScript : ['import Part', '_shape = Part.Shape()', '_shape.read(P["source"])', 'scene = _shape'].join('\n'))
             : args.script,
           params: { ...(fromPath ? { source: fromPath } : {}), ...(args.params && typeof args.params === 'object' ? args.params : {}) },
           run: 0,
           createdAt: new Date().toISOString(),
           history: [],
-          ...(fromPath ? { imported: fromPath } : {}),
+          ...(fromPath ? { imported: fromPath, importedFormat: isStl ? 'stl' : 'brep' } : {}),
         }
         doc.folder = normalizeFolder(args.folder ?? '')
         doc.paramMeta = normalizeParamMeta(args.paramMeta, doc.params)

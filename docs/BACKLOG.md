@@ -54,4 +54,4 @@
 
 - [x] **二进制场景传输**（0.33.0/0.33.1，`docs/DESIGN-SCENE-BINARY.md`；鱼缸总体 412 KB → 94.5 KB，gzip 11.25×）
 - [x] **网盘式文档视图**（0.34.0：`cad_studio_folder`、`/docs`、`/docs/move`、`/import`，面板「模型」抽屉变成文件夹树）
-- [ ] **多格式导入**：STEP/IGES/BREP 已支持（`Part.Shape().read`）。STL 走不通——0.20 的 `Import.insert` 对 STL 报 `no supported file format`，且 `MeshPart` 没有 `meshToShape`（实测 AttributeError），要做得先解决「三角网格→实体」，暂缓；OBJ 同理。DXF 可后续用 `importDXF` 读线框再拉成面。
+- [x] **多格式导入**：STEP/IGES/BREP（`Part.Shape().read`）+ **STL**（0.45.0：三角面缝合成壳，闭合有效转实体，开壳如实导入；`Mesh.Mesh` 读入，不依赖 0.20 缺的 `MeshPart.meshToShape`）

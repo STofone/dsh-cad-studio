@@ -2684,6 +2684,31 @@ scene = s`
   ok('named build keys the scene as model:<name>', st.latest?.docKey === 'model:s8t_named', JSON.stringify(st.latest?.docKey))
 }
 
+// ---- 8u. STL is a mesh: import it by sewing its triangles, and say honestly
+// whether the result is a solid (closed) or just a shell (open).
+{
+  const dir = mkdtempSync(join(tmpdir(), 'cad-harness-stl-'))
+  const stl = `${dir}/box.stl`
+  const made = await call('cad_studio_export', { target: stl, code: 'import Part\nscene = Part.makeBox(10, 10, 10)' })
+  ok('stl import: fixture exported', made.ok === true && existsSync(stl), JSON.stringify({ bytes: made.bytes, err: made.error }))
+
+  const name = `s8u_stl_${process.pid}`
+  const doc = await call('cad_studio_doc', { action: 'create', name, from: stl })
+  ok('stl import: a closed mesh becomes a solid of the right volume',
+    doc.ok === true && near(doc.volume, 1000, 1), JSON.stringify({ ok: doc.ok, volume: doc.volume, err: doc.error }))
+  // The import must be a real document, not a one-shot scene: a rebuild re-reads
+  // the STL through params.source and lands on the same solid.
+  const again = await call('cad_studio_doc', { action: 'update', name })
+  ok('stl import: the document rebuilds from its source file',
+    again.ok === true && near(again.volume, 1000, 1), JSON.stringify({ ok: again.ok, volume: again.volume, err: again.error }))
+
+  const bad = `${dir}/bad.stl`
+  writeFileSync(bad, 'definitely not a mesh')
+  const broken = await call('cad_studio_doc', { action: 'create', name: `s8u_bad_${process.pid}`, from: bad })
+  ok('stl import: a file that is not a mesh fails loudly', broken.ok === false || broken.evaluated === false,
+    JSON.stringify({ ok: broken.ok, evaluated: broken.evaluated, error: String(broken.error ?? '').slice(0, 80) }))
+}
+
 for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [dispose warn]', e.message) } }
 // The persisted pointer must carry the same fields as a history row. It used
 // to be a trimmed {id,title,at}, so `latest.docKey` was undefined and the panel
