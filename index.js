@@ -1782,6 +1782,28 @@ class FreeCadBridge {
     })
   }
 
+  /**
+   * Drags arrive as many non-final values and one final one (#41). One undo
+   * entry per drag, not per frame: the snapshot is taken on the first non-final
+   * value, so undoing a drag returns to the pose it started at — not to wherever
+   * the pointer happened to be when the final request arrived.
+   */
+  beginMotionEdit(record, label) {
+    if (!this.motionEdits) this.motionEdits = new Map()
+    let entry = this.motionEdits.get(record.id)
+    if (!entry) {
+      entry = this.beginAssemblyEdit(record, label)
+      this.motionEdits.set(record.id, entry)
+    }
+    return entry
+  }
+
+  endMotionEdit(record) {
+    const entry = this.motionEdits?.get(record.id)
+    if (this.motionEdits) this.motionEdits.delete(record.id)
+    if (entry) this.endAssemblyEdit(entry, record)
+  }
+
   /** One stack for every undoable mutation, in the order it happened. */
   journal(entry) {
     this.sessionUndo.push({ at: new Date().toISOString(), ...entry })
@@ -7225,21 +7247,37 @@ __out = {"ok": True, "exported": ${JSON.stringify(target)}, "volume": round(scen
         const live = state.bridge
         const record = await live.loadAssembly(typeof body?.assembly === 'string' ? body.assembly : null)
         if (!record) return send(404, JSON.stringify({ error: 'no assembly' }))
+        // A drag sends many intermediate values. `final:false` is the mid-drag
+        // case: it must NOT republish the scene (the whole point of #41 — a
+        // 1.5 M-triangle assembly was rewritten and retransmitted 60×/s).
+        // The placements alone describe the move; the client moves the groups.
+        // Whichever request is final does the one real republish, and its undo
+        // snapshot is taken from the pose the drag started at.
         if (url.pathname.endsWith('/drive')) {
           const jointId = typeof body?.joint === 'string' ? body.joint : record.joints[0]?.id
-          const editLive = live.beginAssemblyEdit(record, 'drive')
+          const final = body?.final !== false
+          const editLive = live.beginMotionEdit(record, 'drive')
           const moved = live.driveJoint(record, jointId, body?.value)
           if (!moved) return send(400, JSON.stringify({ error: 'bad joint or value' }))
+          const placements = assembleScene(record).instances
+          if (!final) {
+            return send(200, JSON.stringify({ ok: true, pending: true, placements, joint: moved.id, value: round6(moved.value) }))
+          }
           const published = await live.republishAssembly(record)
-          live.endAssemblyEdit(editLive, record)
-          return send(200, JSON.stringify({ ok: true, sceneId: published.id, at: published.stats.at, joint: moved.id, value: round6(moved.value) }))
+          live.endMotionEdit(record)
+          return send(200, JSON.stringify({ ok: true, sceneId: published.id, at: published.stats.at, placements, joint: moved.id, value: round6(moved.value) }))
         }
-        const editLive = live.beginAssemblyEdit(record, 'explode')
+        const final = body?.final !== false
+        const editLive = live.beginMotionEdit(record, 'explode')
         const next = live.setExplode(record, body?.factor ?? 1)
         if (next === null) return send(400, JSON.stringify({ error: 'bad factor' }))
+        const placements = assembleScene(record).instances
+        if (!final) {
+          return send(200, JSON.stringify({ ok: true, pending: true, placements, explode: round6(next) }))
+        }
         const published = await live.republishAssembly(record)
-        live.endAssemblyEdit(editLive, record)
-        return send(200, JSON.stringify({ ok: true, sceneId: published.id, at: published.stats.at, explode: round6(next) }))
+        live.endMotionEdit(record)
+        return send(200, JSON.stringify({ ok: true, sceneId: published.id, at: published.stats.at, placements, explode: round6(next) }))
       }
       if (url.pathname.startsWith(`${ROUTE_PREFIX}/scene/`)) {
         const id = decodeURIComponent(url.pathname.slice(`${ROUTE_PREFIX}/scene/`.length))
