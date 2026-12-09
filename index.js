@@ -3823,6 +3823,12 @@ else:
                 if _c <= limit + 1e-9:
                     return _c
             return 0.0
+        def _ratio(_s):
+            # Shop notation: 1:20 rather than 0.05. The factor stays exact in
+            # the result; only the human-readable warning speaks in ratios.
+            if abs(_s - 1.0) < 1e-9:
+                return "1:1"
+            return "1:%g" % round(1.0 / _s, 4) if _s < 1 else "%g:1" % round(_s, 4)
         _given = float(${Number.isFinite(scale) && Number(scale) > 0 ? Number(scale) : 0})
         _clipped = False
         _scale_kind = "standard"
@@ -3942,7 +3948,7 @@ else:
                  "projection": "first" if _first else "third", "dimensions": _dim_list,
                  "directions": {v: list(_views[v]["dir"]) for v in _wanted}}
     if _clipped:
-        __out["warn"] = "显式 scale=%g 这张图纸放不下，已按标准比例 %g 出图；要更大的比例请换大图幅" % (_given, round(_scale, 4))
+        __out["warn"] = "显式比例放不下这张图纸，已按标准比例 %s 出图；要更大的比例请换大图幅" % _ratio(_scale)
 `
       const out = await bridge.run(py, { title: `sheet → ${target}`, publish: false, publishHint: false })
       if (out && out.ok && dxf) {

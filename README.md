@@ -406,7 +406,9 @@ ok 模型目录: 跟随会话工作区（<cwd>/cad-models）
 ## 开发
 
 ```bash
-# 453 条回归：无浏览器，stub cordis ctx 直接调工具（约 1 分钟）
+# 536 条回归：无浏览器，stub cordis ctx 直接调工具（约 1 分钟）
+# TMPDIR 必须是「新的空目录」：harness 把 dataDir 隔离到 $TMPDIR/data，
+# 复用同一个目录会把上一轮的场景/装配带进来，计数类断言就会假失败。
 rm -rf /tmp/cad-h && mkdir -p /tmp/cad-h && TMPDIR=/tmp/cad-h node test/harness.mjs
 node test/stale-bridge.mjs   # 热重载后旧 bridge 实例自愈
 

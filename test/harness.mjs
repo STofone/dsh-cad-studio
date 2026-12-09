@@ -2254,6 +2254,8 @@ endsolid t
   ok('sheet: a standard clamp is explained as such', typeof tight.warn === 'string' && /标准比例/.test(tight.warn), String(tight.warn))
   ok('sheet: clamped layout stays inside the frame', inside(tight), JSON.stringify(tight.layout))
   ok('sheet: clamping is explained', typeof tight.warn === 'string' && /放不下/.test(tight.warn), String(tight.warn))
+  // #42: a shop reads 1:20, not 0.05 — the warning speaks in ratio notation.
+  ok('sheet: the warning names the ratio, not the factor', typeof tight.warn === 'string' && /1:\d/.test(tight.warn), String(tight.warn))
   const autoFit = await call('cad_studio_sheet', { target: join(TMPROOT, 'harness_wide_auto.svg'), source: wide, size: 'A3' })
   ok('sheet: an automatic scale is a standard ratio', autoFit.ok === true && isStd(autoFit.scale) && autoFit.scaleKind === 'standard', `${autoFit.scale}/${autoFit.scaleKind}`)
   ok('sheet: auto fit is not reported as clipped', autoFit.ok === true && autoFit.clipped === false, String(autoFit.clipped))
