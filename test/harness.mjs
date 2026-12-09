@@ -658,6 +658,26 @@ endsolid t
   ok('route /assembly lists joints', Array.isArray(routeList.assemblies) && routeList.assemblies.some((a) => a.joints.length === 1), String(routeList.assemblies?.length))
   const routeDrive = await post('/cad-studio/drive', { assembly: asm.assembly, joint: 'hinge', value: 30 })
   ok('route /drive republishes', routeDrive.status === 200 && JSON.parse(routeDrive.body).value === 30, String(routeDrive.status) + ' ' + routeDrive.body.slice(0, 80))
+  // #41: a drag is many values but must not be many republishes. Mid-drag
+  // replies carry placements only; the scene is written once, on the final one.
+  const beforeDrag = JSON.parse((await hit('/cad-studio/assembly')).body).assemblies.find((a) => a.id === asm.assembly)
+  const preDragScene = await loadSceneGeom(asm.sceneId)
+  const mid = await post('/cad-studio/drive', { assembly: asm.assembly, joint: 'hinge', value: 45, final: false })
+  const midBody = JSON.parse(mid.body)
+  ok('route /drive mid-drag sends placements, not a scene', mid.status === 200 && midBody.pending === true && Array.isArray(midBody.placements) && !midBody.sceneId, JSON.stringify(midBody).slice(0, 120))
+  const midArm = (midBody.placements || []).find((p) => p.name === 'arm')
+  ok('mid-drag placements move the driven instance', Boolean(midArm) && JSON.stringify(midArm.rot) !== JSON.stringify(before.instances.find((i) => i.name === 'arm').rot), JSON.stringify(midArm))
+  const staleScene = await loadSceneGeom(asm.sceneId)
+  ok('mid-drag does not rewrite the scene', JSON.stringify(staleScene.instances.find((i) => i.name === 'arm').rot) === JSON.stringify(preDragScene.instances.find((i) => i.name === 'arm').rot), 'scene pose changed mid-drag')
+  const fin = await post('/cad-studio/drive', { assembly: asm.assembly, joint: 'hinge', value: 45 })
+  const finBody = JSON.parse(fin.body)
+  ok('final drive republishes once', fin.status === 200 && typeof finBody.sceneId === 'string' && finBody.pending === undefined, JSON.stringify(finBody).slice(0, 120))
+  const finScene = await loadSceneGeom(finBody.sceneId)
+  ok('final drive writes the new pose', JSON.stringify(finScene.instances.find((i) => i.name === 'arm').rot) !== JSON.stringify(before.instances.find((i) => i.name === 'arm').rot), 'pose not in scene')
+  const undoneDrag = await call('cad_studio_undo')
+  const undoJoints = JSON.parse((await hit('/cad-studio/assembly')).body).assemblies.find((a) => a.id === asm.assembly).joints
+  ok('one undo entry per drag returns to the pre-drag pose', undoneDrag.ok === true && undoJoints[0].value === beforeDrag.joints[0].value, `undo=${JSON.stringify(undoneDrag).slice(0, 80)} value=${undoJoints[0]?.value}`)
+  await post('/cad-studio/drive', { assembly: asm.assembly, joint: 'hinge', value: 30 })
   const routeEx = await post('/cad-studio/explode', { assembly: asm.assembly, factor: 0 })
   ok('route /explode collapses again', routeEx.status === 200 && JSON.parse(routeEx.body).explode === 0, String(routeEx.status))
   // The models list must not grow when a joint or the explode slider moves:

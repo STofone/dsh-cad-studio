@@ -1099,6 +1099,17 @@ window.__ModuleLoader__.load({
           controls.update()
           userMoved = true
         },
+        // Move one instance without rebuilding the scene (#41): the group owns
+        // a baked matrix, so writing it is the whole update — edges ride along
+        // because they are children of the group.
+        setInstanceTransform(name, rot, translate) {
+          const group = graph.meshes.get(name)
+          if (!group) return
+          const r = rot || [1, 0, 0, 0, 1, 0, 0, 0, 1]
+          const t = translate || [0, 0, 0]
+          group.matrix.set(r[0], r[1], r[2], t[0], r[3], r[4], r[5], t[1], r[6], r[7], r[8], t[2], 0, 0, 0, 1)
+          group.matrixWorldNeedsUpdate = true
+        },
         setInstanceOpacity(name, value) {
           const group = graph.meshes.get(name)
           if (!group) return
@@ -2038,7 +2049,7 @@ const FILE_EXTS = ['step', 'stp', 'iges', 'igs', 'brep', 'stl']
       // Which document sketch is expanded in the 草图 section.
       const [openSketch, setOpenSketch] = useState('')
       const featTimer = useRef(null)
-      const dragRef = useRef({ timer: 0, pending: null })
+      const dragRef = useRef({ timer: 0, pending: null, settle: 0, lastSent: 0 })
       const viewportRef = useRef(null)
 
       const instancesOf = (partId) => (payload.instances || []).filter((i) => i.part === partId)
@@ -2172,32 +2183,78 @@ const FILE_EXTS = ['step', 'stp', 'iges', 'igs', 'brep', 'stl']
           setRelinkNote(String(error?.message ?? error))
         }
       }
-      const postMotion = async (path, body) => {
+      // Motion is the one interaction that must not remount the scene (#41):
+      // 60+ slider values/second used to become 60+ scene rewrites and
+      // retransmissions. A non-final reply carries only `placements` (17 small
+      // matrices), so a drag moves groups in place; only the final request
+      // republishes, once, on pointer-up.
+      const motionSeq = useRef(0)
+      const motionApplied = useRef(0)
+      const applyPlacements = (placements) => {
+        if (!Array.isArray(placements) || !viewportRef.current) return
+        for (const p of placements) {
+          if (p && p.name) viewportRef.current.setInstanceTransform(p.name, p.rot, p.translate)
+        }
+      }
+      const postMotion = async (path, body, final) => {
+        const seq = ++motionSeq.current
         try {
           const res = await fetch(`${ROUTE}${path}`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(body),
+            body: JSON.stringify({ ...body, final: !!final }),
           })
           if (!res.ok) return null
           const out = await res.json()
-          if (out && out.sceneId) await applyScene(out.sceneId, out.at)
+          if (!out) return null
+          // Replies can overtake each other (the final republish is slow). Only
+          // the newest placement wins, so a straggler cannot snap the joint back.
+          if (seq >= motionApplied.current) {
+            motionApplied.current = seq
+            applyPlacements(out.placements)
+          }
+          // A final reply also republished the scene server-side; that file is
+          // what a fresh tab opens, but re-tessellating it here would freeze the
+          // pointer-up moment, so the live view keeps the placements it has.
           return out
         } catch { return null }
       }
-      // A range input fires per pixel: coalesce to one request per ~70 ms so a
-      // drag stays smooth instead of queueing a republish per frame.
+      // A range input fires per pixel: at most one request per 55 ms while
+      // dragging, then one `final:true` 200 ms after the pointer stops.
       const queueMotion = (pending) => {
-        dragRef.current.pending = pending
-        if (dragRef.current.timer) clearTimeout(dragRef.current.timer)
-        dragRef.current.timer = setTimeout(() => {
-          const next = dragRef.current.pending
+        const drag = dragRef.current
+        drag.pending = pending
+        const now = Date.now()
+        const fire = (next, final) => {
           if (!next || !assembly) return
-          if (next.explode !== undefined) postMotion('/explode', { assembly: assembly.id, factor: next.explode })
-          else postMotion('/drive', { assembly: assembly.id, joint: next.joint, value: next.value })
-        }, 70)
+          const body = next.explode !== undefined
+            ? { assembly: assembly.id, factor: next.explode }
+            : { assembly: assembly.id, joint: next.joint, value: next.value }
+          postMotion(next.explode !== undefined ? '/explode' : '/drive', body, final)
+        }
+        const since = now - (drag.lastSent || 0)
+        if (!drag.timer) {
+          if (since >= 55) {
+            drag.lastSent = now
+            fire(pending, false)
+          } else {
+            drag.timer = setTimeout(() => {
+              drag.timer = 0
+              drag.lastSent = Date.now()
+              fire(dragRef.current.pending, false)
+            }, 55 - since)
+          }
+        }
+        if (drag.settle) clearTimeout(drag.settle)
+        drag.settle = setTimeout(() => {
+          drag.settle = 0
+          fire(dragRef.current.pending, true)
+        }, 200)
       }
-      useEffect(() => () => { if (dragRef.current.timer) clearTimeout(dragRef.current.timer) }, [])
+      useEffect(() => () => {
+        if (dragRef.current.timer) clearTimeout(dragRef.current.timer)
+        if (dragRef.current.settle) clearTimeout(dragRef.current.settle)
+      }, [])
       const driveJoint = (jointId, value) => {
         setMotionDraft((prev) => ({ ...prev, [jointId]: value }))
         queueMotion({ joint: jointId, value })
