@@ -2276,6 +2276,65 @@ endsolid t
   ok('assembly: scene file keeps its metadata', asmDisk.assembly && asmDisk.assembly.id === asm.assembly, JSON.stringify(asmDisk.assembly && asmDisk.assembly.id))
   ok('assembly: scene file keeps the joints', Array.isArray(asmDisk.assembly?.joints) && asmDisk.assembly.joints.length === 1, String(asmDisk.assembly?.joints?.length))
 
+  // (2b) #42: the assembly sheet must ship a BOM table and one balloon per
+  // instance per view; a part with holes must be called out; preview must
+  // either render a PNG or name the missing browser.
+  const bomSvg = join(TMPROOT, 'harness_bom.svg')
+  const bomSheet = await call('cad_studio_sheet', {
+    assembly: 'harness_issue5_asm', target: bomSvg, size: 'A4',
+    materials: { blk: '6061-T6' },
+  })
+  const bomText = bomSheet.ok ? readFileSync(bomSvg, 'utf8') : ''
+  const bomRows = Array.isArray(bomSheet.bom) ? bomSheet.bom : []
+  ok('sheet: assembly BOM lists the part with its quantity',
+    bomSheet.ok === true && bomRows.length === 1 && bomRows[0].name === 'blk' && bomRows[0].qty === 2,
+    JSON.stringify(bomRows))
+  ok('sheet: BOM header and material column are drawn',
+    ['序号', '名称', '数量', '材料'].every((t) => bomText.includes(t)) && bomText.includes('6061-T6'),
+    'bom text')
+  ok('sheet: one balloon per instance per view',
+    (bomText.match(/data-bom-ref=/g) || []).length === 2 * (bomSheet.views || []).length,
+    `${(bomText.match(/data-bom-ref=/g) || []).length} refs / ${(bomSheet.views || []).length} views`)
+  const bomOff = await call('cad_studio_sheet', { assembly: 'harness_issue5_asm', target: join(TMPROOT, 'harness_bom_off.svg'), bom: false })
+  ok('sheet: bom:false drops the table and the balloons',
+    bomOff.ok === true && (bomOff.bom || []).length === 0 && (readFileSync(join(TMPROOT, 'harness_bom_off.svg'), 'utf8').match(/data-bom-ref=/g) || []).length === 0,
+    JSON.stringify(bomOff.bom))
+
+  const holesSvg = join(TMPROOT, 'harness_holes.svg')
+  const plate = 'import Part\n_b = Part.makeBox(80, 50, 8)\nfor _x in (15, 65):\n    _h = Part.makeCylinder(4, 8)\n    _h.translate(FreeCAD.Vector(_x, 25, 0))\n    _b = _b.cut(_h)\nscene = _b'
+  const holeSheet = await call('cad_studio_sheet', { target: holesSvg, code: plate, size: 'A4' })
+  const holeText = holeSheet.ok ? readFileSync(holesSvg, 'utf8') : ''
+  ok('sheet: through holes are detected with their diameter',
+    holeSheet.ok === true && Array.isArray(holeSheet.holes) && holeSheet.holes.length === 2 && holeSheet.holes.every((h) => h.diameter === 8),
+    JSON.stringify(holeSheet.holes))
+  ok('sheet: holes are drawn as centre marks with a callout',
+    holeText.includes('通孔') && /2×Ø8/.test(holeText), 'hole callout')
+  const noHoles = await call('cad_studio_sheet', { target: join(TMPROOT, 'harness_holes_off.svg'), code: plate, size: 'A4', holes: false })
+  ok('sheet: holes:false draws no hole marks', noHoles.ok === true && (noHoles.holes || []).length === 0, String((noHoles.holes || []).length))
+
+  const pvSvg = join(TMPROOT, 'harness_preview.svg')
+  await call('cad_studio_sheet', { target: pvSvg, code: 'import Part\nscene = Part.makeBox(40, 30, 10)', size: 'A4' })
+  const pv = await call('cad_studio_preview', { svg: pvSvg, target: join(TMPROOT, 'harness_preview.png') })
+  ok('preview: renders a PNG or names the missing browser',
+    (pv.ok === true && pv.published === false && existsSync(pv.image) && pv.width > 100) ||
+    (pv.ok === false && pv.code === 'no_browser'), JSON.stringify(pv).slice(0, 200))
+  const pvSvgOnly = await call('cad_studio_preview', { svg: pvSvg, format: 'svg' })
+  ok('preview: format svg hands back the source path', pvSvgOnly.ok === true && pvSvgOnly.image === pvSvg, JSON.stringify(pvSvgOnly).slice(0, 160))
+  const noBrowser = await call('cad_studio_preview', { svg: join(TMPROOT, 'does-not-exist.svg') })
+  ok('preview: a missing SVG is a named failure', noBrowser.ok === false && noBrowser.code === 'file_missing', JSON.stringify(noBrowser).slice(0, 160))
+
+  const chkBox = await call('cad_studio_check', { code: 'import Part\nscene = Part.makeBox(10, 10, 10)' })
+  const chkOpen = await call('cad_studio_check', { code: 'import Part\nscene = Part.makePlane(50, 30)' })
+  ok('check: a closed solid has no boundary/non-manifold edges',
+    chkBox.ok === true && chkBox.solids?.[0]?.nonManifoldEdges === 0, JSON.stringify(chkBox.solids?.[0]))
+  ok('check: an open shell reports its boundary edges',
+    chkOpen.ok === false && chkOpen.solids?.[0]?.nonManifoldEdges > 0 &&
+    (chkOpen.problems || []).some((t) => /非流形|边界/.test(t)), JSON.stringify(chkOpen.problems))
+
+  const missingAsm = await call('cad_studio_sheet', { assembly: 'no-such-asm', target: join(TMPROOT, 'nope.svg') })
+  ok('errors: an unknown assembly comes back as assembly_not_found',
+    missingAsm.ok === false && missingAsm.code === 'assembly_not_found', JSON.stringify(missingAsm).slice(0, 160))
+
   // (3) read-only tools must not leave rows behind.
   const rows = () => JSON.parse(readFileSync(join(DATA_DIR, 'state.json'), 'utf8')).history || []
   const before = rows().length

@@ -97,8 +97,8 @@ npm 包：<https://www.npmjs.com/package/dsh-cad-studio>（`dsh plugin` / DSH �
 | 建模 | 声明式特征（box / cylinder / sphere / cone / torus / extrude / revolve / loft / sweep / fuse / cut / common / fillet / chamfer / shell / pattern / translate / rotate / mirror），草图 + 约束驱动，拔模挤出；也可以 `cad_studio_run` 直接跑任意 FreeCAD Python |
 | 模型文档 | `cad_studio_doc` 两种模型：`script`（自由脚本）与 `features`（特征图）。改一条特征整表重算、失败整表回滚；支持改名、复制、`from:"…/x.step"` 把已有 STEP 变成可编辑文档 |
 | 装配 | `cad_studio_assembly` 按 STEP 文件引用零件，同名原地重建保住关节/mate/外观；`joint` / `mate` / `drive` / `explode` 做运动与爆炸图；`deps` 管来源文件（漂移检测、relink、rebuild、prune） |
-| 出图 | `drawing`（HLR → SVG 三视图）、`sheet`（图框 + 标题栏 + 三视图 + 尺寸，A4/A3/A2，可出 DXF）、`section`（截面，孔取负）、`unfold`（板材展开图 DXF/SVG）、`export`（STEP/STL/BREP/IGES）、`mesh`（打印网格：去重/补洞/减面） |
-| 检查 | `check`（有效实体 / 外壳闭合 / 体积 / 问题清单）、`measure`（体积/面积/包围盒/质心/按密度算质量）、`env` / `doctor` / `setup`（运行时自检与一键装 FreeCAD） |
+| 出图 | `sheet`（图框 + 标题栏 + 三视图 + 尺寸 + 标准比例，A4/A3/A2，可出 DXF；装配出 BOM 明细表 + 球标，单件出孔位中心线与 `4×Ø6 通孔` 标注）、`preview`（把出图渲成 PNG，agent 自己先看一眼）、`section`（截面，孔取负）、`unfold`（板材展开图 DXF/SVG）、`export`（STEP/STL/BREP/IGES）、`mesh`（打印网格：去重/补洞/减面） |
+| 检查 | `check`（有效实体 / 外壳闭合 / 边界与非流形边 / 体积 / 问题清单）、`measure`（体积/面积/包围盒/质心/按密度算质量）、`env` / `doctor` / `setup`（运行时自检与一键装 FreeCAD） |
 | 场景 | `+` 菜单里每一行右侧有 `×` | 点一次变「删?」，再点一次删掉这一行与它的缓存（`scenes/scene-N.json`/`.dcs`）；模型文档不动，重新打开或重建即可回来。重复行也会在列表首次加载时自动折叠 |
 | 协作 | `changes` 改动账本 + 写前守卫（人改过之后会话的写会被拒一次，带 `ifRev` 或 `force` 才覆盖）、跨重启的文档撤销、`scene`（场景列表/删除/改名/prune）、`legacy`（只读列出旧 dsh-cad 文档） |
 | 面板 | 多页签（上限 5，各自记住相机与配色）、点选联动、色块换色、显隐 / 透明度 / 线框 / 隔离、标准视图与重新取景、网格 / 轮廓 / 光影、零件树、操作历史、文档网盘视图、参数说明悬浮卡 |
@@ -236,6 +236,11 @@ npm 包：<https://www.npmjs.com/package/dsh-cad-studio>（`dsh plugin` / DSH �
 
 - `cad_studio_sheet {frame:false}` 出一张**没有图框、没有标题栏**的纯三视图（原来的 `cad_studio_drawing` 就是它）；`frame` 默认 `true`，`dims` 默认跟随 `frame`。
 - `cad_studio_sheet` 显式给 `scale` 时按**整块三视图**算能不能放下；放不下就降到可容纳的比例并返回 `clipped: true` + `warn`（以前只按单个视图估，俯视图会被挤出图框、压到标题栏上）；
+- `cad_studio_sheet` 的比例按 **GB/T 14690 / ISO 5455 标准序列**降级：`{scale:1.5}` 放不下时给 `1:2`（不再是 1.1493），返回 `scaleKind: standard|fit`，警告说的是车间记法 `1:20` 而不是因子 `0.05`（#42）；
+- `cad_studio_sheet {assembly:…}` 自动画 **BOM 明细表**（序号/名称/数量/材料/备注，`materials` 填材料）和视图上的**球标**；表放在四个角里最不压视图的那个（`bom:false` 可关）；
+- `cad_studio_sheet` 单件出图会识别**通孔**：沿视图轴的圆柱面画中心十字，并按直径聚合成 `4×Ø6 通孔` 标注（`holes:false` 可关）；识别结果进 `holes` 数组；
+- `cad_studio_preview` 把出图渲成 PNG（`{source|model|assembly|svg}`, `target`, `width`），agent 能亲眼检查图框/视图/标题栏；找不到浏览器时返回 `code:"no_browser"` 而不是失败，`CAD_STUDIO_BROWSER` 可指定可执行文件（#42）；
+- 失败现在带机器可读 `code`（`assembly_not_found` / `scene_model` / `file_missing` / `no_browser` / `kernel_failed`），提示词可以按 `code` 分支而不是匹配中文；
 - 装配场景落盘时把 `assembly` 元数据一起写回场景文件，重载面板不会再丢关节和标题；
 - `measure / check / sheet / unfold / mesh / section / export` 默认不再往模型列表里塞一行（探针不再变成「场景」）；
 - `cad_studio_doc` 的脚本模型：`print()` 的内容回到 `stdout`，`__out` 里的自定义字段回到 `out`，`triangles` 随重建刷新 —— 以前脚本唯一的诊断通道被丢掉了，只剩 `errors: []`。
