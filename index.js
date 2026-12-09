@@ -3812,21 +3812,40 @@ else:
         _uw = max(c[0] + c[2] for c in _uc.values()) - min(c[0] for c in _uc.values())
         _uh = max(c[1] + c[3] for c in _uc.values()) - min(c[1] for c in _uc.values())
         _fit = min(_avail_w / max(_uw, 1e-6), _avail_h / max(_uh, 1e-6))
+        # GB/T 14690 (ISO 5455) scales: preferred 1:1, 1:2, 1:5, 1:10, 2:1, 5:1
+        # plus the allowed intermediate ones (1:1.5, 1:2.5, 1:3, 1:4, 1:6,
+        # 2:1.5). A shop rejects anything else — the old fallback handed back
+        # 1.1493:1 because it just took whatever fitted (#42).
+        _STD = (5.0, 4.0, 2.5, 2.0, 1.5, 1.0, 2.0 / 3.0, 0.5, 0.4, 1.0 / 3.0,
+                0.25, 0.2, 1.0 / 6.0, 0.1, 0.05, 0.02)
+        def _std_le(limit):
+            for _c in _STD:
+                if _c <= limit + 1e-9:
+                    return _c
+            return 0.0
         _given = float(${Number.isFinite(scale) && Number(scale) > 0 ? Number(scale) : 0})
         _clipped = False
+        _scale_kind = "standard"
         if _given > 0:
-            # An explicit scale the sheet cannot hold would silently drop a view
-            # out of frame; take what fits and say so.
-            _scale = min(_given, _fit)
-            _clipped = _given > _fit + 1e-9
+            if _given <= _fit + 1e-9:
+                _scale = _given
+            else:
+                # An explicit scale the sheet cannot hold would silently drop a
+                # view out of frame; step down to the nearest standard scale.
+                _scale = _std_le(_fit)
+                _clipped = True
+                if _scale <= 0:
+                    _scale = _fit
+                    _scale_kind = "fit"
         else:
             _scale = 0.0
-            for _cand in (2.0, 1.5, 1.0, 0.5, 0.4, 0.25, 0.2, 0.1, 0.05):
+            for _cand in (2.0, 1.5, 1.0, 2.0 / 3.0, 0.5, 0.4, 1.0 / 3.0, 0.25, 0.2, 1.0 / 6.0, 0.1, 0.05, 0.02):
                 if _cand <= _fit:
                     _scale = _cand
                     break
             if _scale <= 0:
                 _scale = _fit
+                _scale_kind = "fit"
 
         def _size(view):
             _ex = _views[view]["ext"]
@@ -3918,12 +3937,12 @@ else:
         os.makedirs(os.path.dirname(${JSON.stringify(target)}) or ".", exist_ok=True)
         _write_text(${JSON.stringify(target)}, _svg)
         __out = {"ok": True, "path": ${JSON.stringify(target)}, "bytes": os.path.getsize(${JSON.stringify(target)}),
-                 "sheet_mm": [_SW, _SH], "scale": round(_scale, 4), "clipped": _clipped, "views": _wanted, "layout": _layout,
+                 "sheet_mm": [_SW, _SH], "scale": round(_scale, 4), "scaleKind": _scale_kind, "clipped": _clipped, "views": _wanted, "layout": _layout,
                  "extents": {_v: [round(_views[_v]["ext"][0], 4), round(_views[_v]["ext"][1], 4)] for _v in _wanted},
                  "projection": "first" if _first else "third", "dimensions": _dim_list,
                  "directions": {v: list(_views[v]["dir"]) for v in _wanted}}
     if _clipped:
-        __out["warn"] = "显式 scale=%g 这张图纸放不下，已按 %g 出图；要更大的比例请换大图幅" % (_given, round(_scale, 4))
+        __out["warn"] = "显式 scale=%g 这张图纸放不下，已按标准比例 %g 出图；要更大的比例请换大图幅" % (_given, round(_scale, 4))
 `
       const out = await bridge.run(py, { title: `sheet → ${target}`, publish: false, publishHint: false })
       if (out && out.ok && dxf) {
