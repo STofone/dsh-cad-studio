@@ -1,3 +1,10 @@
+## 0.45.1
+
+- **`build(name:"X")` 造的场景模型可以被 `model="X"` 解析**：`measure` / `sheet` / `export` / `check` / `section` / `unfold` 都按场景里留下的 ops 重放，不再报「pass either source…」（#39）。场景记录里没有 ops 时给出指名道姓的错误，而不是装作没传参数。
+- **场景 `instances[].bbox` 改用 `optimalBoundingBox()`**：圆环从偏大的 115.767 mm 回到真实的 100 mm；`pivot:"center"` 也改用同一个紧包围盒中心（#39）。
+- **`hole` 接受 `r`（半径）**：提示里一直写 `r:r`，但内核只认 `d`，于是 `{kind:"cut", with:{kind:"hole", r:3}}` 静默不减料（板子出来一个孔都没有）。现在 `r` 与 `d` 等价（#39 顺带）。
+- **单独一个 `hole` 特征不再静默跳过**：文档层和内核层都直接报错，并给出 `{kind:"cut", with:{kind:"hole", …}}` 的写法。
+
 ## 0.45.0（breaking）
 
 - **工具改名**：`cad_studio_feature` → `cad_studio_build`、`cad_studio_features` → `cad_studio_edit`。旧名字不再注册；参数不变。
