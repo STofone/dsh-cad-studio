@@ -2657,7 +2657,8 @@ scene = s`
 
   const bad = await call('cad_studio_build', { model: 's8s_unknown_op', ops: [{ kind: 'box', size: [1, 1, 1] }, { kind: 'hole', r: 0.4, depth: 1 }] })
   const said = JSON.stringify(bad.errors ?? bad)
-  ok('unknown op hint: a bare hole names the cut.with spelling', said.includes("with:{kind:'hole'"),
+  ok('unknown op hint: a bare hole names the cut.with spelling',
+    said.includes('不能单独当一个特征') && said.includes('with:{kind'),
     said.slice(said.indexOf('hole'), said.indexOf('hole') + 90))
 
   // Leave a document scene as the newest one: the pointer check below reads
@@ -2707,6 +2708,45 @@ scene = s`
   const broken = await call('cad_studio_doc', { action: 'create', name: `s8u_bad_${process.pid}`, from: bad })
   ok('stl import: a file that is not a mesh fails loudly', broken.ok === false || broken.evaluated === false,
     JSON.stringify({ ok: broken.ok, evaluated: broken.evaluated, error: String(broken.error ?? '').slice(0, 80) }))
+}
+
+// ---- 8v. A named one-shot build publishes a scene keyed model:<name> but has
+// no document; model= must still resolve it by replaying the stored ops, and
+// must not fall back to "pass either source …" (issue #39).
+{
+  const name = `s8v_named_${process.pid}`
+  const made = await call('cad_studio_build', {
+    name,
+    ops: [
+      { kind: 'box', size: [100, 60, 10] },
+      { kind: 'cut', with: { kind: 'hole', at: [10, 10, 10], r: 3, depth: 10 } },
+      { kind: 'cut', with: { kind: 'hole', at: [90, 10, 10], r: 3, depth: 10 } },
+      { kind: 'cut', with: { kind: 'hole', at: [10, 50, 10], r: 3, depth: 10 } },
+      { kind: 'cut', with: { kind: 'hole', at: [90, 50, 10], r: 3, depth: 10 } },
+    ],
+  })
+  ok('named build: publishes a scene with the model key', made.ok === true && String(made.sceneId).startsWith('scene-'), JSON.stringify(made).slice(0, 160))
+  const m = await call('cad_studio_measure', { model: name })
+  ok('named build: measure(model=) replays the ops',
+    m.ok === true && near(m.volume, 60000 - 4 * Math.PI * 9 * 10, 1), JSON.stringify({ ok: m.ok, volume: m.volume, error: m.error }))
+  const unknown = await call('cad_studio_measure', { model: `s8v_nope_${process.pid}` })
+  ok('named build: an unknown model still errors', unknown.ok === false, JSON.stringify({ ok: unknown.ok }))
+}
+
+// ---- 8w. The scene's per-instance bbox is the tight box, not BoundBox: a torus
+// reads 115.77 wide under BoundBox and 100 under optimalBoundingBox (issue #39).
+{
+  const dir = mkdtempSync(join(tmpdir(), 'cad-harness-bbox-'))
+  const step = `${dir}/torus.step`
+  const ex = await call('cad_studio_export', { target: step, code: 'import Part\nscene = Part.makeTorus(40, 10)' })
+  ok('instance bbox: torus fixture exported', ex.ok === true && existsSync(step), JSON.stringify({ err: ex.error }))
+  const asm = await call('cad_studio_assembly', { parts: [{ name: 'torus', path: step }], instances: [{ name: 't', part: 'torus' }] })
+  ok('instance bbox: assembly published', asm.ok === true, JSON.stringify({ ok: asm.ok, err: asm.error }))
+  const scene = JSON.parse(readFileSync(join(DATA_DIR, 'scenes', `${asm.sceneId}.json`), 'utf8'))
+  const bb = scene.instances?.[0]?.bbox
+  ok('instance bbox: tight (torus is 100 x 100 x 20)',
+    bb && near(bb.max[0], 50, 0.01) && near(bb.min[0], -50, 0.01) && near(bb.max[2], 10, 0.01),
+    JSON.stringify(bb))
 }
 
 for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [dispose warn]', e.message) } }

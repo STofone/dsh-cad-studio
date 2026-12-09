@@ -923,7 +923,7 @@ for _i in _INSTS:
             if isinstance(_pv, str):
                 if _pv != "center":
                     raise RuntimeError("pivot 只接受 'center' 或 [x, y, z]；世界原点旋转没有明确含义，要么用默认的 origin，要么给显式的点")
-                _pb = _shapes[_i["part"]].BoundBox
+                _pb = _shapes[_i["part"]].optimalBoundingBox()
                 _px, _py, _pz = _pb.Center.x, _pb.Center.y, _pb.Center.z
             else:
                 _px, _py, _pz = float(_pv[0]), float(_pv[1]), float(_pv[2])
@@ -935,7 +935,10 @@ for _i in _INSTS:
     _copy = _shapes[_i["part"]].copy()
     _copy.Placement = _pl
     _placed.append(_copy)
-    _bb0 = _copy.BoundBox
+    # BoundBox is padded (a torus reads 115.77 wide for a 100 mm one); the
+    # scene bbox feeds framing, picking and outside collision pre-filters, so it
+    # must be the tight box the measure tool already reports (issue #39).
+    _bb0 = _copy.optimalBoundingBox()
     _instances.append({"name": _i["name"], "part": _i["part"], "rot": _rot, "translate": _tr,
                        "bbox": {"min": [round(_bb0.XMin, 3), round(_bb0.YMin, 3), round(_bb0.ZMin, 3)],
                                 "max": [round(_bb0.XMax, 3), round(_bb0.YMax, 3), round(_bb0.ZMax, 3)]}})
@@ -2523,8 +2526,13 @@ def _prim(op, _cur=None):
         # Standard hole: simple through/blind, counterbore, or countersink.
         # Returns the SOLID TO SUBTRACT, so callers write {kind:"cut", with:{kind:"hole",...}}.
         d = float(op.get("d", op.get("diameter", 0)) or 0)
+        # r is the radius spelling every hint/example uses; accepting it here
+        # means an honest r=3 hole cuts instead of silently subtracting a
+        # zero-diameter cylinder (a plate came out with no holes, issue #39).
+        if d <= 0 and float(op.get("r", 0) or 0) > 0:
+            d = 2.0 * float(op.get("r"))
         if d <= 0:
-            raise RuntimeError("hole 需要 d（直径，> 0）")
+            raise RuntimeError("hole 需要 d（直径）或 r（半径），> 0")
         dep = float(op.get("depth", 0) or 0)
         at = _v3(op.get("at"), (0.0, 0.0, 0.0))
         direc = _dir(op.get("dir"), (0.0, 0.0, -1.0))
@@ -2828,6 +2836,8 @@ for _idx, _op in enumerate(_OPS):
             _shape = _shape.rotate(_v3(_op.get("at")), _dir(_op.get("axis")), float(_op["deg"]))
         elif _k == "mirror":
             _shape = _shape.mirror(_v3(_op.get("at")), _dir(_op.get("normal")))
+        elif _k == "hole":
+            raise RuntimeError('hole 不能单独当一个特征：写成 {kind:"cut", with:{kind:"hole", at:[x,y,z], r:r 或 d:d, depth:d}}')
         else:
             _KNOWN = ("box/cylinder/sphere/cone/torus/hole/extrude/revolve/loft/sweep/fuse/cut/common/"
                       "fillet/chamfer/shell/pattern_linear/pattern_circular/translate/rotate/mirror")
@@ -3500,6 +3510,30 @@ if not _shapes:
         const record = findAssembly(model)
         if (record) return assemblyShapes(record)
       } catch {}
+      // A named one-shot build publishes a scene keyed `model:<name>` but has no
+      // document. Replay the ops it stored instead of claiming no model was
+      // passed at all (issue #39).
+      const key = `model:${model}`
+      const row = bridge.history.find((h) => h.docKey === key)
+      if (row) {
+        let payload = null
+        try { payload = JSON.parse(await readFile(join(FreeCadBridge.dataDir, 'scenes', `${row.id}.json`), 'utf8')) } catch {}
+        const ops = payload?.buildOps?.ops
+        if (Array.isArray(ops) && ops.length) {
+          // Same bridge modelShapes() does: a document binds `scene`, while the
+          // sheet/section/measure preludes read `_shapes`.
+          const head = featuresScript(ops, null, { sketches: payload.buildOps?.sketches ?? {} })
+          return { py: `${head}
+_shapes = []
+for _n in ("scene", "_shape", "shape", "result"):
+    _cand = globals().get(_n)
+    if _cand is not None and hasattr(_cand, "tessellate"):
+        _shapes = [_cand]
+        break
+` }
+        }
+        return { error: `「${model}」是 cad_studio_build 生成的场景模型（${row.id}），没有留下可重放的参数；用 source= 指向它导出的文件，或改用 cad_studio_doc 建可编辑的文档模型` }
+      }
       return null
     }
     const py = shapesFrom({ source, code })
@@ -4530,7 +4564,13 @@ required: ['ops'],
       // its name and the persisted pointer keeps its docKey, so the saved look
       // survives a restart (issue #36). Unnamed builds stay doc-less on purpose:
       // there is no document for the pointer to name.
-      return bridge.run(py, { title: title ?? name ?? 'feature', docKey: name ? `model:${name}` : '' })
+      return bridge.run(py, {
+        title: title ?? name ?? 'feature',
+        docKey: name ? `model:${name}` : '',
+        // No document backs a one-shot build, so the ops ride in the scene payload:
+        // they are what `model=<name>` replays for measure / sheet / export (#39).
+        meta: name ? { buildOps: { ops, sketches: sketches && typeof sketches === 'object' ? sketches : {} } } : null,
+      })
     },
   })
 
@@ -5614,6 +5654,10 @@ required: ['ops'],
       const list = Array.isArray(withs) ? withs : withs ? [withs] : []
       need(list.length > 0, `需要 with 子图元（{kind:"box",size:[…]}，或用数组一次减/并多个）`)
       need(list.every(tool), 'with 里的每一项都要是图元（box/cylinder/sphere/cone/torus/hole/extrude/revolve），且带 kind')
+    } else if (kind === 'hole') {
+      // The kernel subtracts a hole only inside {kind:"cut", with:{…}}; a bare
+      // hole step used to be skipped without a word and the plate came out solid.
+      throw new Error(`${where}：hole 不能单独当一个特征，写成 {kind:"cut", with:{kind:"hole", at:[x,y,z], r:r 或 d:d, depth:d}}`)
     } else if (kind === 'fillet') need(pos(probe.r), '需要 r>0')
     else if (kind === 'chamfer') need(pos(probe.d), '需要 d>0')
     else if (kind === 'shell') need(pos(probe.t), '需要 t>0（壁厚）')
