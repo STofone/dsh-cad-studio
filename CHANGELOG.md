@@ -1,3 +1,16 @@
+## 0.45.2
+
+出图闭环（[#42](https://github.com/STofone/dsh-cad-studio/issues/42)）：agent 第一次能「看见」自己出的图，装配图能直接下单。
+
+- **新增 `cad_studio_preview`**：把 sheet/drawing 的 SVG 渲成 PNG 返回路径（`{svg | source|model|assembly, target, width}`，默认宽 1200）。只读工具，不往模型列表里塞场景。找不到浏览器时返回 `code:"no_browser"` 而不是抛错；`CAD_STUDIO_BROWSER` 可指向 msedge/chrome/chromium，也会自动用 Playwright 缓存里的 chromium。
+- **装配出图带 BOM 明细表 + 球标**：`sheet {assembly:…}` 在四个角里挑最不压视图的位置画（序号/名称/数量/材料/备注），每视图按实例投影画带引线的圆圈序号；`materials:{零件名:材料}` 填材料列，`bom:false` 可关。返回 `bom` 行与 `balloons` 数。
+- **单件出图带孔位标注**：识别沿视图轴的圆柱面（通孔），画中心十字并按直径聚合成 `4×Ø6 通孔`；`holes:false` 可关，识别结果进 `holes` 数组。
+- **`check` 加边界/非流形边计数**：`nonManifoldEdges`（正常实体每条边恰有 2 个面），>0 进 `problems`。体积和面数都看不出来的 T 形接缝/开缝，这一条能抓。
+- **失败带机器可读 `code`**：`assembly_not_found` / `scene_model` / `file_missing` / `no_browser` / `kernel_failed`，提示词可以按 `code` 分支。
+- **`sheet` 的警告改说车间记法**：`已按标准比例 1:20 出图`，不再写因子 `0.05`（harness 有 `/1:\d/` 断言）。
+- 新增 [`docs/WORKFLOW.md`](docs/WORKFLOW.md)：入口选择 + 三条配方（参数化零件 / 钣金展开 / 装配干涉）+ 踩过的坑。
+- `README` 修两处：回归条数 453→536；写明 harness 的 `TMPDIR` 必须是**新的空目录**（复用会把上一轮场景带进计数类断言，dsh-dev 实测 12 条假失败）。
+
 ## 0.45.1
 
 - **`build(name:"X")` 造的场景模型可以被 `model="X"` 解析**：`measure` / `sheet` / `export` / `check` / `section` / `unfold` 都按场景里留下的 ops 重放，不再报「pass either source…」（#39）。场景记录里没有 ops 时给出指名道姓的错误，而不是装作没传参数。

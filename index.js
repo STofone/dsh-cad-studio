@@ -3482,13 +3482,18 @@ if not _shapes:
     const byName = new Map(record.spec.parts.map((part) => [part.name, part]))
     const items = assembleScene(record).instances.map((inst) => {
       const file = byName.get(inst.part)
-      return { path: file?.path ?? '', rot: inst.rot, translate: inst.translate }
+      return { name: inst.name, part: inst.part, path: file?.path ?? '', rot: inst.rot, translate: inst.translate }
     })
     const py = `${PRELUDE}
 import Part, FreeCAD, json as _json
 _ITEMS = _json.loads(${JSON.stringify(JSON.stringify(items))})
 _shapes = []
 _SKIPPED = []
+# Per-instance world bbox (after the solved pose): the sheet draws balloons on
+# these and the BOM table counts parts, so both need the placed geometry, not
+# the saved base pose (issue #42).
+_INSTS = []
+_PART_ORDER = []
 for _it in _ITEMS:
     _p = _it.get("path") or ""
     if not _p or not os.path.exists(_p):
@@ -3503,8 +3508,19 @@ for _it in _ITEMS:
                         0.0, 0.0, 0.0, 1.0)
     _s.transformShape(_m)
     _shapes.append(_s)
+    _b = _s.optimalBoundingBox()
+    _INSTS.append({"name": _it.get("name"), "part": _it.get("part"),
+                   "min": [round(_b.XMin, 3), round(_b.YMin, 3), round(_b.ZMin, 3)],
+                   "max": [round(_b.XMax, 3), round(_b.YMax, 3), round(_b.ZMax, 3)]})
+    if _it.get("part") not in _PART_ORDER:
+        _PART_ORDER.append(_it.get("part"))
 if not _shapes:
     __out = {"ok": False, "error": "这个装配的零件文件都读不到：" + ", ".join(_SKIPPED)}
+else:
+    _BOMROWS = []
+    for _i, _name in enumerate(_PART_ORDER):
+        _BOMROWS.append({"no": _i + 1, "name": _name,
+                         "qty": sum(1 for _x in _INSTS if _x["part"] == _name)})
 `
     return {
       py,
@@ -3520,8 +3536,14 @@ if not _shapes:
     if (explicit || looksLikeAssembly) {
       const want = explicit || model.trim()
       let record
-      try { record = findAssembly(want) } catch (error) { return { error: String(error?.message ?? error) } }
-      if (!record) return { error: `没有这个装配：${want}` }
+      try {
+        record = findAssembly(want)
+      } catch (error) {
+        // findAssembly() throws its human message; keep the same text but tag
+        // it so prompts/tests can branch without matching Chinese (#42).
+        return { error: String(error?.message ?? error), code: 'assembly_not_found' }
+      }
+      if (!record) return { error: `没有这个装配：${want}`, code: 'assembly_not_found' }
       return assemblyShapes(record)
     }
     if (typeof model === 'string' && model) {
@@ -3554,13 +3576,17 @@ for _n in ("scene", "_shape", "shape", "result"):
         break
 ` }
         }
-        return { error: `「${model}」是 cad_studio_build 生成的场景模型（${row.id}），没有留下可重放的参数；用 source= 指向它导出的文件，或改用 cad_studio_doc 建可编辑的文档模型` }
+        return { error: `「${model}」是 cad_studio_build 生成的场景模型（${row.id}），没有留下可重放的参数；用 source= 指向它导出的文件，或改用 cad_studio_doc 建可编辑的文档模型`, code: 'scene_model' }
       }
       return null
     }
     const py = shapesFrom({ source, code })
     return py ? { py } : null
   }
+
+  // Machine-readable failure: the message is for the model, `code` is for the
+  // prompt/tests (issue #42 asked for doc_not_found/scene_model/file_missing…).
+  const failFrom = (srcInfo) => ({ ok: false, error: srcInfo.error, ...(srcInfo.code ? { code: srcInfo.code } : {}) })
 
   const writeShapeFile = (target, src, opts = {}) => {
     const minVolume = Number.isFinite(opts.minVolume) && opts.minVolume > 0 ? Number(opts.minVolume) : 0
@@ -3688,7 +3714,7 @@ required: ['target'],
       }
       const srcInfo = await srcFrom({ source, code, model, assembly })
       if (!srcInfo) return { ok: false, error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
-      if (srcInfo.error) return { ok: false, error: srcInfo.error }
+      if (srcInfo.error) return failFrom(srcInfo)
       const src = srcInfo.py
       if (!src) return { ok: false, error: 'pass either source (a model file) or code (FreeCAD Python)' }
       const out = await writeShapeFile(target, src, { minVolume, alsoStl, unify })
@@ -3745,6 +3771,9 @@ else:
         frame: { type: 'boolean', description: 'Draw the sheet frame and title block (default true). false = a plain three-view drawing with no frame/title block (what cad_studio_drawing used to produce).' },
         dims: { type: 'boolean', description: 'Draw overall dimension lines (default: true when frame is on, off when frame is off).' },
         dxf: { type: 'boolean', description: 'Also write a sidecar .dxf next to the SVG.' },
+        bom: { type: 'boolean', description: 'For an assembly: draw the BOM table (序号/名称/数量/材料) and numbered balloons on the views. Default true.' },
+        materials: { type: 'object', description: 'Part name -> material text for the BOM table, e.g. {"安装板":"6061-T6"}. Unknown parts show "-".' },
+        holes: { type: 'boolean', description: 'For a single part: detect through holes (cylindrical faces along the view axis), draw centre-line crosshairs and one callout (e.g. 4xØ6 通孔). Default true.' },
       },
         assembly: { type: 'string', description: 'An assembly id (asm-3) or its unique title: its instances are placed with the solved joint/mate pose, so the drawing matches what the panel shows.' },
       required: ['target'],
@@ -3754,13 +3783,14 @@ else:
       schema: { type: 'object', properties: { ok: { type: 'boolean' }, path: { type: 'string' }, scale: { type: 'number' } } },
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
-    execute: async ({ target, source, code, model, assembly, size, projection, views, scale, title, number, material, frame, dims, dxf }) => {
+    execute: async ({ target, source, code, model, assembly, size, projection, views, scale, title, number, material, frame, dims, dxf, bom, materials, holes }) => {
       if (!target || extOf(target) !== 'svg') return { ok: false, error: 'target must be a .svg path' }
       const srcInfo = await srcFrom({ source, code, model, assembly })
       if (!srcInfo) return { ok: false, error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
-      if (srcInfo.error) return { ok: false, error: srcInfo.error }
+      if (srcInfo.error) return failFrom(srcInfo)
       const src = srcInfo.py
       const wanted = Array.isArray(views) && views.length ? views : ['front', 'top', 'right']
+      const matMap = materials && typeof materials === 'object' ? materials : {}
       const py = `${PRELUDE}
 ${src}
 import os, re, TechDraw
@@ -3768,6 +3798,10 @@ _SIZES = {"A4": (297.0, 210.0), "A3": (420.0, 297.0), "A2": (594.0, 420.0)}
 _M = 10.0
 _TBW, _TBH = 180.0, 40.0
 _GAP = 26.0
+_MAT = json.loads(${JSON.stringify(JSON.stringify(matMap))})
+
+def _esc(t):
+    return str(t).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 if not _shapes:
     __out = {"ok": False, "error": "nothing to draw: pass a source path, a model, or bind scene / export_shapes"}
@@ -3904,6 +3938,120 @@ else:
                 _dims_svg.append('<text x="%r" y="%r" font-size="3.2" fill="#111" text-anchor="middle" font-family="sans-serif" transform="rotate(90 %r %r)">%s</text>' % (
                     _xd + 7.0, _py + _h / 2.0, _xd + 7.0, _py + _h / 2.0, _hm))
 
+        # ---- assembly: balloons + BOM table (issue #42) ------------------
+        _INS = globals().get("_INSTS") or []
+        _BROWS = globals().get("_BOMROWS") or []
+        _DRAW_BOM = bool(${bom === false ? 'False' : 'True'}) and bool(_BROWS)
+        _bal = []
+        if _DRAW_BOM:
+            for _v in _wanted:
+                _px0 = _cells[_v][0] + _offx; _py0 = _cells[_v][1] + _offy
+                _minu = getattr(_bb, _VIEW_MINMAX[_v][0])
+                _maxv = getattr(_bb, _VIEW_MINMAX[_v][1])
+                for _ins in _INS:
+                    _mn, _mx = _ins["min"], _ins["max"]
+                    _u = (_mn[0] + _mx[0]) / 2.0 if _v != "right" else (_mn[1] + _mx[1]) / 2.0
+                    _w0 = (_mn[2] + _mx[2]) / 2.0 if _v in ("front", "right") else (_mn[1] + _mx[1]) / 2.0
+                    _sx = _px0 + (_u - _minu) * _scale
+                    _sy = _py0 + (_maxv - _w0) * _scale
+                    _no = 0
+                    for _row in _BROWS:
+                        if _row["name"] == _ins["part"]:
+                            _no = _row["no"]
+                    _bx = _sx + 9.0; _by = _sy - 9.0
+                    _bal.append('<g data-bom-ref="%d" stroke="#111" fill="none" stroke-width="0.3">'
+                                '<path d="M %r %r L %r %r"/><circle cx="%r" cy="%r" r="2.6"/></g>'
+                                '<text x="%r" y="%r" font-size="3.0" fill="#111" text-anchor="middle" font-family="sans-serif">%d</text>' % (
+                                    _no, _sx, _sy, _bx, _by, _bx, _by, _bx, _by + 1.05, _no))
+        _bom = []
+        if _DRAW_BOM and _FRAME:
+            _BW, _HH, _RH = 132.0, 7.0, 6.0
+            _rows = _BROWS[:10]
+            _bh = _HH + _RH * len(_rows)
+            # Pick the free corner: the BOM must not sit on a view. Bottom-right
+            # above the title block is the drawing-standard spot, but a centred
+            # view block often owns that rectangle -- score all four corners by
+            # overlap area and take the clearest one.
+            def _overl(_x, _y):
+                _a = 0.0
+                for _cell in _cells.values():
+                    _vx = _cell[0] + _offx; _vy = _cell[1] + _offy
+                    _ox = max(0.0, min(_x + _BW, _vx + _cell[2]) - max(_x, _vx))
+                    _oy = max(0.0, min(_y + _bh, _vy + _cell[3]) - max(_y, _vy))
+                    _a += _ox * _oy
+                return _a
+            _spots = [
+                (_SW - _M - _BW, (_SH - _M - _TBH) - 6.0 - _bh),
+                (_M + 2.0, (_SH - _M - _TBH) - 6.0 - _bh),
+                (_SW - _M - _BW, _M + 2.0),
+                (_M + 2.0, _M + 2.0),
+            ]
+            _bx0, _by0 = min(_spots, key=lambda _p2: _overl(*_p2))
+            _cols = [12.0, 66.0, 14.0, 22.0, 18.0]
+            _bom.append('<g stroke="#111" fill="none" stroke-width="0.4"><rect x="%r" y="%r" width="%r" height="%r"/>' % (_bx0, _by0, _BW, _bh))
+            _cum = _bx0
+            for _cw in _cols[:-1]:
+                _cum += _cw
+                _bom.append('<path d="M %r %r L %r %r"/>' % (_cum, _by0, _cum, _by0 + _bh))
+            _bom.append('<path d="M %r %r L %r %r"/></g>' % (_bx0, _by0 + _HH, _bx0 + _BW, _by0 + _HH))
+            for _i, _h in enumerate(["序号", "名称", "数量", "材料", "备注"]):
+                _cxx = _bx0 + sum(_cols[:_i]) + _cols[_i] / 2.0
+                _bom.append('<text x="%r" y="%r" font-size="3.2" font-weight="600" fill="#111" text-anchor="middle" font-family="sans-serif">%s</text>' % (_cxx, _by0 + 4.9, _h))
+            for _ri, _row in enumerate(_rows):
+                _cyy = _by0 + _HH + _ri * _RH + 4.3
+                _vals = [str(_row["no"]), _row["name"], str(_row["qty"]), (_MAT.get(_row["name"]) or "-"), ""]
+                for _i, _val in enumerate(_vals):
+                    _cxx = _bx0 + sum(_cols[:_i]) + _cols[_i] / 2.0
+                    _bom.append('<text x="%r" y="%r" font-size="3.0" fill="#111" text-anchor="middle" font-family="sans-serif">%s</text>' % (_cxx, _cyy, _esc(_val)))
+
+        # ---- single part: hole centre marks + one callout per diameter -----
+        _holes = []
+        _hsvg = []
+        if bool(${holes === false ? 'False' : 'True'}) and not _INS:
+            _seen = {}
+            for _v in _wanted:
+                _vd = FreeCAD.Vector(*_VIEW_DIRS[_v])
+                _minu = getattr(_bb, _VIEW_MINMAX[_v][0])
+                _maxv = getattr(_bb, _VIEW_MINMAX[_v][1])
+                _px0 = _cells[_v][0] + _offx; _py0 = _cells[_v][1] + _offy
+                for _f in _shape.Faces:
+                    _surf = getattr(_f, "Surface", None)
+                    if _surf is None or _surf.__class__.__name__ != "Cylinder":
+                        continue
+                    if abs(_surf.Axis.dot(_vd)) < 0.999:
+                        continue
+                    _r = float(_surf.Radius)
+                    if _r <= 1e-6:
+                        continue
+                    _c = _surf.Center
+                    _u = _c.x if _v != "right" else _c.y
+                    _w0 = _c.z if _v in ("front", "right") else _c.y
+                    _sx = _px0 + (_u - _minu) * _scale
+                    _sy = _py0 + (_maxv - _w0) * _scale
+                    _key = (_v, round(_sx, 1), round(_sy, 1))
+                    if _key in _seen:
+                        continue
+                    _seen[_key] = True
+                    _cl = 2.4
+                    _hsvg.append('<g stroke="#111" fill="none" stroke-width="0.2"><path d="M %r %r L %r %r"/><path d="M %r %r L %r %r"/></g>' % (
+                        _sx - _cl, _sy, _sx + _cl, _sy, _sx, _sy - _cl, _sx, _sy + _cl))
+                    _holes.append({"view": _v, "x": round(_sx, 2), "y": round(_sy, 2), "diameter": round(2.0 * _r, 2)})
+            # one callout per (view, diameter) rounded to 0.1 mm
+            _groups = {}
+            for _h in _holes:
+                _k = (_h["view"], round(_h["diameter"], 1))
+                _groups[_k] = _groups.get(_k, 0) + 1
+            _ci = 0
+            for (_hv, _hd), _n in sorted(_groups.items()):
+                _cell = _cells.get(_hv)
+                if not _cell:
+                    continue
+                _cx0 = _cell[0] + _offx + _cell[2] + 4.0
+                _cy0 = _cell[1] + _offy + 6.0 + _ci * 5.0
+                _txt = "%d×Ø%g 通孔" % (_n, _hd)
+                _hsvg.append('<text x="%r" y="%r" font-size="3.0" fill="#111" font-family="sans-serif">%s</text>' % (_cx0, _cy0, _esc(_txt)))
+                _ci += 1
+
         _frame = ('<g stroke="#111" fill="none" stroke-width="0.5">'
                   '<rect x="%r" y="%r" width="%r" height="%r"/>'
                   '<rect x="%r" y="%r" width="%r" height="%r"/></g>' % (
@@ -3938,15 +4086,17 @@ else:
             _frame = ""
             _tb = []
         _svg = ('<?xml version="1.0" encoding="UTF-8"?>\\n' + '<svg xmlns="http://www.w3.org/2000/svg" width="%rmm" height="%rmm" viewBox="0 0 %r %r">'
-                '<rect width="100%%" height="100%%" fill="white"/>%s%s%s%s%s</svg>') % (
-            _SW, _SH, _SW, _SH, _frame, "".join(_views_svg), "".join(_dims_svg), "".join(_labels), "".join(_tb))
+                '<rect width="100%%" height="100%%" fill="white"/>%s%s%s%s%s%s%s%s</svg>') % (
+            _SW, _SH, _SW, _SH, _frame, "".join(_views_svg), "".join(_dims_svg), "".join(_labels),
+            "".join(_hsvg), "".join(_bal), "".join(_bom), "".join(_tb))
         os.makedirs(os.path.dirname(${JSON.stringify(target)}) or ".", exist_ok=True)
         _write_text(${JSON.stringify(target)}, _svg)
         __out = {"ok": True, "path": ${JSON.stringify(target)}, "bytes": os.path.getsize(${JSON.stringify(target)}),
                  "sheet_mm": [_SW, _SH], "scale": round(_scale, 4), "scaleKind": _scale_kind, "clipped": _clipped, "views": _wanted, "layout": _layout,
                  "extents": {_v: [round(_views[_v]["ext"][0], 4), round(_views[_v]["ext"][1], 4)] for _v in _wanted},
                  "projection": "first" if _first else "third", "dimensions": _dim_list,
-                 "directions": {v: list(_views[v]["dir"]) for v in _wanted}}
+                 "directions": {v: list(_views[v]["dir"]) for v in _wanted},
+                 "bom": _BROWS if _DRAW_BOM else [], "balloons": len(_bal), "holes": _holes}
     if _clipped:
         __out["warn"] = "显式比例放不下这张图纸，已按标准比例 %s 出图；要更大的比例请换大图幅" % _ratio(_scale)
 `
@@ -4002,7 +4152,7 @@ __out = {"ok": True, "path": _side, "bytes": os.path.getsize(_side)}
       if (!source && !code && !model && !assembly) return { ok: false, error: 'pass source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
       const srcInfo = await srcFrom({ source, code, model, assembly })
       if (!srcInfo) return { ok: false, error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
-      if (srcInfo.error) return { ok: false, error: srcInfo.error }
+      if (srcInfo.error) return failFrom(srcInfo)
       const src = srcInfo.py
       const pair = Array.isArray(from) && Array.isArray(to) && from.length === 3 && to.length === 3
       const py = `${PRELUDE}
@@ -4059,7 +4209,7 @@ ${pair ? `    __out["distance"] = round((FreeCAD.Vector(${JSON.stringify(from)})
       const floor = Number.isFinite(minVolume) ? Number(minVolume) : 0.001
       const srcInfo = await srcFrom({ source, code, model, assembly })
       if (!srcInfo) return { ok: false, error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
-      if (srcInfo.error) return { ok: false, error: srcInfo.error }
+      if (srcInfo.error) return failFrom(srcInfo)
       const src = srcInfo.py
       // Volume 0 with ShapeType "Solid" is a real failure mode on this kernel
       // (lofting two faces, revolving about an axis perpendicular to the profile),
@@ -4080,9 +4230,21 @@ for _i, _s in enumerate(_shapes):
                 _open.append(_k)
         except Exception:
             pass
+    # Boundary/non-manifold edges: a watertight solid has exactly two faces per
+    # edge. One ancestor means a hole in the skin, three or more means a T-joint
+    # that confuses slicers -- both are invisible in a volume or a face count.
+    _nm = 0
+    try:
+        for _e in _s.Edges:
+            _n = len(_s.ancestorsOfType(_e, Part.Face))
+            if _n != 2:
+                _nm += 1
+    except Exception:
+        _nm = -1
     _item = {
         "index": _i,
         "type": str(_s.ShapeType),
+        "nonManifoldEdges": _nm,
         "volume": round(_vol, 3),
         "area": round(float(_s.Area or 0.0), 3),
         "solids": len(_s.Solids),
@@ -4102,6 +4264,8 @@ for _i, _s in enumerate(_shapes):
         _problems.append("%s 没有实体（只有面/壳）" % _tag)
     if _open:
         _problems.append("%s 有 %d 个外壳未闭合：不是水密体，打印/布尔会漏" % (_tag, len(_open)))
+    if _nm > 0:
+        _problems.append("%s 有 %d 条边界/非流形边（正常实体每条边恰有 2 个面）" % (_tag, _nm))
 __out = {
     "ok": len(_problems) == 0,
     "checked": len(_items),
@@ -4140,7 +4304,7 @@ __out = {
       if (absTarget && !(absTarget.startsWith('/') || /^[A-Za-z]:[\\/]/.test(absTarget))) return { ok: false, error: 'target must be an absolute path' }
       const srcInfo = await srcFrom({ source, code, model, assembly })
       if (!srcInfo) return { ok: false, error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
-      if (srcInfo.error) return { ok: false, error: srcInfo.error }
+      if (srcInfo.error) return failFrom(srcInfo)
       const src = srcInfo.py
       const py = `${PRELUDE}
 ${src}
@@ -4387,7 +4551,7 @@ __out = _out
       const doRepair = repair !== false
       const srcInfo = await srcFrom({ source, code, model, assembly })
       if (!srcInfo) return { ok: false, error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
-      if (srcInfo.error) return { ok: false, error: srcInfo.error }
+      if (srcInfo.error) return failFrom(srcInfo)
       const src = srcInfo.py
       // Meshing is a different pipeline from the BRep checks: a shape can be a
       // valid solid and still mesh into duplicated points / flipped normals.
@@ -4435,6 +4599,126 @@ else:
     },
   })
 
+  // ---- Preview: rasterise a sheet so the agent can SEE its own drawing ------
+  // A sheet is only worth anything if the agent can check it: the 0.36 bugs
+  // (view outside the frame, arcs drawn as diagonals) were invisible in every
+  // return value and only showed up in a rendered PNG (issue #42).
+  const BROWSER_NAMES = ['msedge', 'microsoft-edge', 'microsoft-edge-stable',
+    'google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'chrome']
+  const whichSync = (name) => {
+    const sep = process.platform === 'win32' ? ';' : ':'
+    const exts = process.platform === 'win32' ? ['.exe', '.cmd', ''] : ['']
+    for (const dir of String(process.env.PATH ?? '').split(sep)) {
+      if (!dir) continue
+      for (const ext of exts) {
+        const p = join(dir, name + ext)
+        try { if (statSync(p).isFile()) return p } catch {}
+      }
+    }
+    return null
+  }
+  const findBrowser = () => {
+    const env = String(process.env.CAD_STUDIO_BROWSER ?? '').trim()
+    if (env && existsSync(env)) return env
+    const cands = []
+    if (process.platform === 'win32') {
+      for (const base of [process.env['PROGRAMFILES'], process.env['PROGRAMFILES(X86)'], process.env.LOCALAPPDATA]) {
+        if (!base) continue
+        cands.push(join(base, 'Microsoft', 'Edge', 'Application', 'msedge.exe'))
+        cands.push(join(base, 'Google', 'Chrome', 'Application', 'chrome.exe'))
+      }
+    } else {
+      cands.push('/usr/bin/microsoft-edge', '/usr/bin/microsoft-edge-stable',
+        '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable',
+        '/usr/bin/chromium', '/usr/bin/chromium-browser')
+      // Playwright's browser cache: the one browser a dev container is likely to
+      // already have, without asking anyone to install Chrome.
+      try {
+        const cache = join(homedir(), '.cache', 'ms-playwright')
+        for (const name of readdirSync(cache)) {
+          if (!name.startsWith('chromium-')) continue
+          cands.push(join(cache, name, 'chrome-linux64', 'chrome'))
+          cands.push(join(cache, name, 'chrome-linux', 'chrome'))
+        }
+      } catch {}
+    }
+    for (const c of cands) if (existsSync(c)) return c
+    for (const n of BROWSER_NAMES) { const p = whichSync(n); if (p) return p }
+    return null
+  }
+  const rasterizeSvg = async (svgPath, target, width) => {
+    const browser = findBrowser()
+    if (!browser) {
+      return { ok: false, code: 'no_browser', error: '没有找到可用的浏览器（msedge/chrome/chromium）。装一个，或用 CAD_STUDIO_BROWSER 指向它的可执行文件' }
+    }
+    let text = ''
+    try { text = await readFile(svgPath, 'utf8') } catch { return { ok: false, code: 'file_missing', error: `读不到 SVG：${svgPath}` } }
+    const mw = /width="([\d.]+)mm"/.exec(text)
+    const mh = /height="([\d.]+)mm"/.exec(text)
+    if (!mw || !mh) {
+      return { ok: false, code: 'kernel_failed', error: '这张 SVG 没写 mm 尺寸（width/height），没法确定视口；请用 sheet 的产物，或给 width 且改用它产生的图' }
+    }
+    const W = Math.max(200, Math.round(Number(width) > 0 ? Math.min(4000, Number(width)) : 1200))
+    const H = Math.max(200, Math.round((W * Number(mh[1])) / Number(mw[1])))
+    mkdirSync(dirname(target), { recursive: true })
+    const args = ['--headless=new', '--disable-gpu', '--no-sandbox', '--disable-dev-shm-usage',
+      '--hide-scrollbars', '--force-device-scale-factor=1', '--default-background-color=FFFFFFFF',
+      `--window-size=${W},${H}`, `--screenshot=${target}`,
+      `file://${resolve(svgPath).replace(/\\/g, '/')}`]
+    const code = await new Promise((done) => {
+      const child = spawn(browser, args, { stdio: 'ignore' })
+      const timer = setTimeout(() => { try { child.kill('SIGKILL') } catch {} done(124) }, 120000)
+      child.on('error', () => { clearTimeout(timer); done(-1) })
+      child.on('exit', (c) => { clearTimeout(timer); done(c ?? -1) })
+    })
+    if (code !== 0 || !existsSync(target)) {
+      return { ok: false, code: 'no_browser', error: `浏览器没有产出截图（exit ${code}，${browser}）` }
+    }
+    return { ok: true, image: target, width: W, height: H, bytes: statSync(target).size, published: false, browser }
+  }
+
+  tool({
+    name: 'cad_studio_preview',
+    description: 'Rasterise a drawing to PNG so you can SEE it before handing it to anyone: renders the sheet (frame, views, dimensions, BOM) into an image and returns its path. Read-only: never publishes a scene. A sheet you have not looked at is a sheet you have not checked — the 0.36 view-out-of-frame and arc-as-diagonal bugs were invisible in the JSON.',
+    parameters: {
+      type: 'object',
+      properties: {
+        svg: { type: 'string', description: 'An existing sheet/drawing SVG to rasterise. Omit to render a sheet from source/model/assembly first.' },
+        source: { type: 'string', description: 'With no svg: model file to draw (STEP/IGES/BREP/STL).' },
+        model: { type: 'string', description: 'With no svg: saved document (or assembly title) to draw.' },
+        assembly: { type: 'string', description: 'With no svg: assembly id (asm-3) or unique title, drawn with the solved joint pose.' },
+        target: { type: 'string', description: 'Absolute .png output path. Default: next to the SVG.' },
+        format: { type: 'string', description: 'png (default) or svg (just returns the SVG path).' },
+        width: { type: 'number', description: 'Image width in px, default 1200 (cap 4000). Height follows the sheet aspect.' },
+        size: { type: 'string', description: 'When rendering a fresh sheet: A4 (default), A3 or A2.' },
+        title: { type: 'string', description: 'When rendering a fresh sheet: part name for the title block.' },
+      },
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', properties: { ok: { type: 'boolean' }, image: { type: 'string' }, width: { type: 'number' }, height: { type: 'number' }, bytes: { type: 'number' }, published: { type: 'boolean' } } },
+      render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
+    },
+    execute: async ({ svg, source, model, assembly, target, format, width, size, title }) => {
+      const want = String(format ?? 'png').toLowerCase()
+      let svgPath = typeof svg === 'string' && svg ? svg : null
+      if (svgPath && !existsSync(svgPath)) return { ok: false, code: 'file_missing', error: `没有这张 SVG：${svgPath}` }
+      if (!svgPath) {
+        if (!source && !model && !assembly) return { ok: false, code: 'file_missing', error: '给 svg，或者 source / model / assembly 三选一' }
+        const tmp = join(tmpdir(), `cad-preview-${process.pid}-${Date.now()}.svg`)
+        const sheet = await tools.get('cad_studio_sheet').execute({
+          source, model, assembly, target: tmp, size: size ?? 'A4', title,
+        }, {})
+        if (!sheet?.ok) return { ok: false, code: sheet?.code ?? 'kernel_failed', error: sheet?.error ?? 'sheet 出图失败' }
+        svgPath = sheet.path
+      }
+      if (want !== 'png') return { ok: true, image: svgPath, published: false, format: 'svg' }
+      const png = typeof target === 'string' && /\.png$/i.test(target) ? target : svgPath.replace(/\.svg$/i, '.png')
+      const out = await rasterizeSvg(svgPath, png, width)
+      return out.ok ? { ...out, format: 'png', svg: svgPath } : out
+    },
+  })
+
   tool({
     name: 'cad_studio_section',
     description: `Cross-section of a solid: slice it with a plane and report closed loops, area and perimeter; optionally write the outline as SVG (for laser/CNC nesting). Axis is X/Y/Z, at is the plane offset in mm.`,
@@ -4461,7 +4745,7 @@ else:
       if (absTarget && !(absTarget.startsWith('/') || /^[A-Za-z]:[\\/]/.test(absTarget))) return { ok: false, error: 'target must be an absolute path' }
       const srcInfo = await srcFrom({ source, code, model, assembly })
       if (!srcInfo) return { ok: false, error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
-      if (srcInfo.error) return { ok: false, error: srcInfo.error }
+      if (srcInfo.error) return failFrom(srcInfo)
       const src = srcInfo.py
       const py = `${PRELUDE}
 ${src}
