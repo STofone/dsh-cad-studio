@@ -2246,9 +2246,16 @@ endsolid t
   const frameTop = 10, frameBottom = 297 - 10 - 40 - 6
   const inside = (o) => (o.layout || []).every((v) => v.y >= frameTop - 0.01 && v.y + v.h <= frameBottom + 0.01)
   ok('sheet: an oversized scale is clamped', tight.ok === true && tight.clipped === true && tight.scale < 4, `${tight.scale}/${tight.clipped}`)
+  // #42: never hand back 1.1493:1 — a shop rejects a scale that is not in the
+  // GB/T 14690 (ISO 5455) series.
+  const STD = [5, 4, 2.5, 2, 1.5, 1, 2 / 3, 0.5, 0.4, 1 / 3, 0.25, 0.2, 1 / 6, 0.1, 0.05, 0.02]
+  const isStd = (v) => STD.some((c) => Math.abs(c - v) < 5e-5)
+  ok('sheet: a clamped scale is a standard ratio', tight.ok === true && isStd(tight.scale) && tight.scaleKind === 'standard', `${tight.scale}/${tight.scaleKind}`)
+  ok('sheet: a standard clamp is explained as such', typeof tight.warn === 'string' && /标准比例/.test(tight.warn), String(tight.warn))
   ok('sheet: clamped layout stays inside the frame', inside(tight), JSON.stringify(tight.layout))
   ok('sheet: clamping is explained', typeof tight.warn === 'string' && /放不下/.test(tight.warn), String(tight.warn))
   const autoFit = await call('cad_studio_sheet', { target: join(TMPROOT, 'harness_wide_auto.svg'), source: wide, size: 'A3' })
+  ok('sheet: an automatic scale is a standard ratio', autoFit.ok === true && isStd(autoFit.scale) && autoFit.scaleKind === 'standard', `${autoFit.scale}/${autoFit.scaleKind}`)
   ok('sheet: auto fit is not reported as clipped', autoFit.ok === true && autoFit.clipped === false, String(autoFit.clipped))
   ok('sheet: auto layout stays inside the frame', inside(autoFit), JSON.stringify(autoFit.layout))
 
