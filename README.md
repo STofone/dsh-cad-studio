@@ -73,6 +73,8 @@ npm 包：<https://www.npmjs.com/package/dsh-cad-studio>（`dsh plugin` / DSH �
 | `dataDir` | `''`（= `$DSH_HOME/cad-studio`） | 场景/外观/撤销日志/BREP 缓存放哪；也可用环境变量 `CAD_STUDIO_DATA_DIR` |
 | `autoOpen` | `'session'` | 面板何时自己占位右栏：`session` = 只有做 CAD 的会话（默认）、`always` = 每个会话、`off` = 从不（页签留在「+」菜单里） |
 | `trustedHosts` | `[]` | 额外允许访问 `/cad-studio/*` 的主机名（本机回环默认允许） |
+| `reuseWorker` | `true`（非 Windows） | 复用同一个 `freecadcmd` 进程跑脚本，省掉每次约 1 秒冷启动；出异常自动降级为一次性进程。环境变量 `CAD_STUDIO_REUSE_WORKER=0` 可关 |
+| `workerMaxJobs` | `400` | 单个常驻内核最多跑多少个任务后回收（内核状态被脚本改脏时总还有上限） |
 
 `autoOpen: 'session'` 的判据是宿主侧的两个信号：这个会话最近一次发布过场景（`lastSession`），或它拥有更早发布过的场景。也就是说——只有真正在这里建过模的对话，右栏才会自动让出位置；别的对话不受打扰。
 
@@ -407,11 +409,14 @@ ok 模型目录: 跟随会话工作区（<cwd>/cad-models）
 - **`extrude` 支持 3D 剖面点与 `dir`**：三角棱柱写 `{kind:"extrude", points:[[0,0,0],[40,0,0],[0,30,0]], dir:[0,0,20]}`，不用再拿 `base`/`h` 手算覆盖范围。
 - 特征参数在 `normalizeFeature` 阶段就校验，报错带行号与名字：`特征 f10（倒角_左后） cut：需要 with 子图元（…）`——不会再从 FreeCAD 里冒出一句 `第 10 步（cut）失败：'with'`。
 - 删掉的面板行不会被下一次发布「复活」：`persist()` 会跟磁盘对账，只保留磁盘上还有的、或本进程发布过的行。
+- **`run` 不再每次冷启动一个 `freecadcmd`**：默认复用常驻内核（`reuseWorker`），跨任务保留的只有 FreeCAD 进程本身；每个任务的 globals 依然是全新的，脚本之间看不到彼此的变量。内核被脚本弄崩时下一次调用自动降级为一次性进程并重建内核。
+- **`run` 的模块白名单**：只放行 `Part` / `Import` / `Mesh` / `MeshPart` / `FreeCAD` / `Draft` / `Sketcher` / `PartDesign` 与 `math` / `json` / `statistics` 等纯计算库；`os` / `subprocess` / `sys` / `socket` 和 `__import__` 都会被拒（脚本跑在内核进程里，能开网络和文件的 API 也不该暴露给提示词）。
+- **`check` 新增 `minWall`（最小壁厚，默认 0 = 关）**：对成对的平行平面量间距，`problems` 里会写「疑似薄壁：… 平行平面间距」并进 `thinWalls`；面数 >800 的复杂件自动跳过（启发式，不是精确厚度分析）。
 
 ## 开发
 
 ```bash
-# 536 条回归：无浏览器，stub cordis ctx 直接调工具（约 1 分钟）
+# 560 条回归：无浏览器，stub cordis ctx 直接调工具（约 3 分钟）
 # TMPDIR 必须是「新的空目录」：harness 把 dataDir 隔离到 $TMPDIR/data，
 # 复用同一个目录会把上一轮的场景/装配带进来，计数类断言就会假失败。
 rm -rf /tmp/cad-h && mkdir -p /tmp/cad-h && TMPDIR=/tmp/cad-h node test/harness.mjs

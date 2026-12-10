@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { homedir } from 'node:os'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { apply, __binSearch } from '../index.js'
 
 const tools = new Map()
@@ -127,6 +127,23 @@ ok('open publishes next scene id', opened.sceneId === 'scene-3', String(opened.s
 const badPy = await call('cad_studio_run', { code: 'raise RuntimeError("boom")\n__out = {"ok": True}' })
 ok('python error returns ok:false', badPy.ok === false, JSON.stringify(badPy).slice(0, 160))
 ok('python error carries stderr', typeof badPy.stderr === 'string' && badPy.stderr.includes('boom'))
+
+// ---- 4c. #46 item 46.3: the run allowlist is an allowlist ----------------
+const runBad = await call('cad_studio_run', { code: 'import os\nscene = Part.makeBox(1,1,1)', publish: false })
+ok('run: import os is refused by the allowlist', runBad.ok === false && /被拒[\s\S]*os/.test(String(runBad.error)), JSON.stringify(runBad).slice(0, 160))
+const runDyn = await call('cad_studio_run', { code: 'x = __import__("os")\nscene = Part.makeBox(1,1,1)', publish: false })
+ok('run: __import__ is refused', runDyn.ok === false && /__import__/.test(String(runDyn.error)), JSON.stringify(runDyn).slice(0, 160))
+const runGood = await call('cad_studio_run', { code: 'import math\nscene = Part.makeBox(1, 1, math.sqrt(4))', publish: false })
+ok('run: math is still allowed', runGood.ok === true && near(runGood.volume, 2, 0.01), JSON.stringify(runGood).slice(0, 160))
+
+// ---- 4d. #46 item 46.4: minWall is opt-in and flags a 0.4 mm plate -------
+const thin = await call('cad_studio_check', { code: 'scene = Part.makeBox(20, 20, 0.4)', minWall: 1.0 })
+ok('check: minWall flags a 0.4 mm plate', thin.ok === false && thin.problems.some((p) => /薄壁/.test(p)), JSON.stringify(thin.problems))
+ok('check: thinWalls carries the gap', thin.solids?.[0]?.thinWalls?.some((g) => near(g, 0.4, 0.01)), JSON.stringify(thin.solids?.[0]?.thinWalls))
+const thick = await call('cad_studio_check', { code: 'scene = Part.makeBox(20, 20, 2)', minWall: 1.0 })
+ok('check: minWall stays quiet on a 2 mm plate', thick.ok === true, JSON.stringify(thick.problems))
+const noWall = await call('cad_studio_check', { code: 'scene = Part.makeBox(20, 20, 0.4)' })
+ok('check: minWall is off by default', noWall.ok === true, JSON.stringify(noWall.problems))
 
 const badOpen = await call('cad_studio_open', { path: `${TMPROOT}/does-not-exist.step` })
 ok('missing file returns ok:false', badOpen.ok === false, JSON.stringify(badOpen).slice(0, 160))
@@ -2362,6 +2379,115 @@ endsolid t
   ok('doc script: __out comes back', up.out && up.out.tag === 'boxes-3', JSON.stringify(up.out))
   ok('doc script: triangles follow the rebuild', typeof tri0 === 'number' && typeof up.triangles === 'number' && up.triangles !== tri0, `${tri0} → ${up.triangles}`)
   await call('cad_studio_doc', { action: 'delete', name })
+}
+
+// ---- 8i-b. #46.1 golden-file checks on the SVG we hand out -----------------
+// Three invariants that would have caught 0.36's misplaced arc command at the
+// time: every path vertex inside the viewBox, the scene file's per-instance
+// bbox equal to measure's bounds, and a valid UTF-8 XML document.
+{
+  const svgText = readFileSync(join(TMPROOT, 'harness_wide_auto.svg'), 'utf8')
+  const vb = svgText.match(/viewBox="0 0 ([\d.]+) ([\d.]+)"/)
+  // Views are <g transform="translate(..) matrix(..)"> wrappers around a
+  // scale(1,-1) HLR block, so the raw path numbers are local to the view. Walk
+  // the group stack and compose the 2D transforms; "inside the frame" then
+  // means the drawing's own coordinates, not a local box.
+  const pts = (() => {
+    const mul = (A, B) => [
+      A[0] * B[0] + A[2] * B[1], A[1] * B[0] + A[3] * B[1],
+      A[0] * B[2] + A[2] * B[3], A[1] * B[2] + A[3] * B[3],
+      A[0] * B[4] + A[2] * B[5] + A[4], A[1] * B[4] + A[3] * B[5] + A[5],
+    ]
+    const apply = (M, x, y) => [M[0] * x + M[2] * y + M[4], M[1] * x + M[3] * y + M[5]]
+    const local = (attr) => {
+      let M = [1, 0, 0, 1, 0, 0]
+      const re = /(translate|scale|matrix|rotate)\(([^)]*)\)/g
+      let g
+      while ((g = re.exec(attr || ''))) {
+        const n = (g[2].match(/-?[\d.]+/g) || []).map(Number)
+        let T
+        if (g[1] === 'translate') T = [1, 0, 0, 1, n[0] || 0, n[1] || 0]
+        else if (g[1] === 'scale') T = [n[0], 0, 0, n.length > 1 ? n[1] : n[0], 0, 0]
+        else if (g[1] === 'matrix') T = [n[0], n[1], n[2], n[3], n[4], n[5]]
+        else {
+          const a = (n[0] || 0) * Math.PI / 180
+          T = [Math.cos(a), Math.sin(a), -Math.sin(a), Math.cos(a), 0, 0]
+        }
+        M = mul(M, T) // list applies left to right: t1 then t2 means t1 o t2
+      }
+      return M
+    }
+    const out = []
+    const stack = [[1, 0, 0, 1, 0, 0]]
+    const tok = /<g\b([^>]*)>|<\/g>|<path[^>]*\bd="([^"]+)"/g
+    let m
+    while ((m = tok.exec(svgText))) {
+      if (m[0] === '</g>') { if (stack.length > 1) stack.pop(); continue }
+      if (m[1] !== undefined) {
+        const attr = /\btransform="([^"]*)"/.exec(m[1])?.[1]
+        // nested group: world = parent o child (child applies first)
+        stack.push(mul(stack[stack.length - 1], local(attr)))
+        continue
+      }
+      const M = stack[stack.length - 1]
+      const re = /([MLATmlat])([^MLATmlat]*)/g
+      let g
+      let cx = 0, cy = 0
+      while ((g = re.exec(m[2]))) {
+        const nums = (g[2].match(/-?\d+(?:\.\d+)?/g) || []).map(Number)
+        const rel = g[1] === g[1].toLowerCase()
+        const step = /[Aa]/.test(g[1]) ? 7 : 2
+        for (let i = 0; i + step - 1 < nums.length + 1; i += step) {
+          const x = nums[i], y = nums[i + 1]
+          if (!Number.isFinite(x) || !Number.isFinite(y)) break
+          const px = rel ? cx + x : x, py = rel ? cy + y : y
+          out.push(apply(M, px, py)); cx = px; cy = py
+          if (step === 2 && i + 2 >= nums.length) break
+        }
+      }
+    }
+    return out
+  })()
+  const W = Number(vb?.[1]), H = Number(vb?.[2])
+  // +-2 mm, not +-5% of the sheet: a view shifted 60 mm must fail, and 60 mm
+  // is inside a 5% band on A3 (21 mm) -- the loose band made the tooth toothless
+  // (verified: shift +60 still passed until this tightened).
+  const m = 2
+  const inside = pts.filter(([x, y]) => x >= -m && x <= W + m && y >= -m && y <= H + m)
+  ok('svg: every path vertex is inside the viewBox (+-2mm)',
+    !!vb && pts.length >= 50 && inside.length === pts.length,
+    `${inside.length}/${pts.length} in ${W}x${H}`)
+
+  // The scene file is what the panel reopens; its per-instance bbox must agree
+  // with what measure reports for the same pose, or framing/picking drifts.
+  const scenePath = readdirSync(join(DATA_DIR, 'scenes'))
+    .filter((f) => f.endsWith('.json'))
+    .map((f) => join(DATA_DIR, 'scenes', f))
+    .find((f) => {
+      try { return JSON.parse(readFileSync(f, 'utf8'))?.assembly?.title === 'harness_issue5_asm' } catch { return false }
+    })
+  ok('scene: the assembly scene file is found for the golden check', !!scenePath, String(scenePath))
+  const sc = JSON.parse(readFileSync(scenePath, 'utf8'))
+  const boxes = (sc.instances || []).map((i) => i.bbox).filter(Boolean)
+  const union = {
+    min: [0, 1, 2].map((k) => Math.min(...boxes.map((b) => b.min[k]))),
+    max: [0, 1, 2].map((k) => Math.max(...boxes.map((b) => b.max[k]))),
+  }
+  const meas = await call('cad_studio_measure', { assembly: 'harness_issue5_asm' })
+  const near = (a, b) => a.every((v, k) => Math.abs(v - b[k]) <= 0.01)
+  ok('scene: instance bbox union equals measure bounds',
+    boxes.length > 0 && near(union.min, [meas.bounds.x[0], meas.bounds.y[0], meas.bounds.z[0]]) &&
+    near(union.max, [meas.bounds.x[1], meas.bounds.y[1], meas.bounds.z[1]]),
+    JSON.stringify({ union, bounds: meas.bounds }))
+
+  const raw = readFileSync(join(TMPROOT, 'harness_wide_auto.svg'))
+  const noBom = !(raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf)
+  const text = raw.toString('utf8')
+  const headOk = text.startsWith('<?xml') || text.startsWith('<svg')
+  ok('svg: valid UTF-8 XML, no BOM, one root',
+    noBom && !text.includes('\uFFFD') && (text.match(/<svg\b/g) || []).length === 1 &&
+    headOk && text.trim().endsWith('</svg>'),
+    `bom=${!noBom} repl=${text.includes('\uFFFD')} roots=${(text.match(/<svg\b/g) || []).length} head=${headOk}`)
 }
 
 // ---- 8j. issue #6: export/check/measure/drawing/sheet take an assembly ----
