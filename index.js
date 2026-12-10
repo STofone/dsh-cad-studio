@@ -405,6 +405,19 @@ function freecadException(text) {
   return m ? m[1].trim() : null
 }
 
+/**
+ * Last line of a resident-kernel traceback, decoded. FreeCAD often raises
+ * OSError whose args are a dict carrying sErrMsg ('Unknown extension'); a plain
+ * RuntimeError is just `RuntimeError: text`.
+ */
+function workerError(traceback) {
+  const last = String(traceback ?? '').trim().split('\n').filter(Boolean).pop() || ''
+  const occ = /'sErrMsg':\s*'([^']*)'/.exec(last)
+  if (occ) return occ[1]
+  const m = /^[\w.]*(?:Error|Exception|Exit)\s*:\s*(.*)$/.exec(last)
+  return m ? m[1] : null
+}
+
 function hintForException(message) {
   if (!message) return undefined
   if (/Unknown extension/i.test(message)) {
@@ -424,6 +437,10 @@ function hintForException(message) {
  * (local→world, columns = the instance's axes) plus a translation; a joint is a
  * rotation about (axis, origin) or a translation along axis, applied on top.
  */
+const round3 = (v) => {
+  const r = Math.round(v * 1e3) / 1e3
+  return Object.is(r, -0) ? 0 : r
+}
 const round6 = (v) => {
   const r = Math.round(v * 1e6) / 1e6
   return Object.is(r, -0) ? 0 : r
@@ -759,6 +776,32 @@ function solveMates(record) {
 function assembleScene(record) {
   const explode = record.explode ?? 0
   const placed = solveMates(record)
+  // World AABB of one instance, derived from the part's mesh. The kernel scene
+  // (assembly tool) carries an exact optimalBoundingBox; a republish (drive /
+  // explode / mate) used to drop it, so the scene file's bbox silently vanished
+  // and drifted from what measure reports (#46 golden test).
+  const meshBox = (part, rot, translate) => {
+    const verts = part?.verts
+    if (!Array.isArray(verts) || verts.length < 9) return null
+    const min = [Infinity, Infinity, Infinity]
+    const max = [-Infinity, -Infinity, -Infinity]
+    for (let i = 0; i < verts.length; i += 3) {
+      const x = verts[i], y = verts[i + 1], z = verts[i + 2]
+      const px = rot[0] * x + rot[1] * y + rot[2] * z + translate[0]
+      const py = rot[3] * x + rot[4] * y + rot[5] * z + translate[1]
+      const pz = rot[6] * x + rot[7] * y + rot[8] * z + translate[2]
+      if (px < min[0]) min[0] = px
+      if (py < min[1]) min[1] = py
+      if (pz < min[2]) min[2] = pz
+      if (px > max[0]) max[0] = px
+      if (py > max[1]) max[1] = py
+      if (pz > max[2]) max[2] = pz
+    }
+    return {
+      min: min.map((v) => round3(v)),
+      max: max.map((v) => round3(v)),
+    }
+  }
   const instances = record.base.map((base) => {
     const start = placed.get(base.name) ?? base
     let rot = start.rot.slice()
@@ -775,7 +818,8 @@ function assembleScene(record) {
       }
     }
     if (explode) translate = addVec(translate, scaleVec(subVec(base.center, record.center), explode))
-    return { name: base.name, part: base.part, rot: rot.map(round6), translate: translate.map(round6) }
+    const bbox = meshBox(record.parts.find((p) => p.id === base.part), rot, translate)
+    return { name: base.name, part: base.part, rot: rot.map(round6), translate: translate.map(round6), ...(bbox ? { bbox } : {}) }
   })
   return {
     parts: record.parts,
@@ -1062,6 +1106,11 @@ class FreeCadBridge {
     this.rebuilding = new Set()
     this.sessionUndo = []
     this.sessionRedo = []
+    // #46 item 46.2: one freecadcmd process serves many jobs. Every call used to
+    // pay ~1.2 s of kernel boot, which is ~60% of a small job's wall time.
+    this.worker = null
+    this.workerSeq = 0
+    this.workerJobs = 0
     this.assemblySeq = 0
     this.droppedScenes = new Set()
     /**
@@ -2094,6 +2143,165 @@ class FreeCadBridge {
     }
   }
 
+  /** Kill the resident kernel; the next job starts a fresh one. */
+  killWorker() {
+    const w = this.worker
+    this.worker = null
+    if (w) {
+      try { w.pending.forEach((p) => p.resolve({ rc: -1, out: '', err: 'worker killed' })) } catch {}
+      try { w.child.kill('SIGKILL') } catch {}
+    }
+  }
+
+  _startWorker(bin) {
+    if (this.worker) return this.worker
+    // The worker is a tiny REPL: read one JSON job per line from stdin, exec it
+    // in a fresh globals dict (state from one job must not leak into the next),
+    // and report exceptions on a marker line. The job code itself prints the
+    // BEGIN/END payload the one-shot path prints.
+    const py = [
+      // freecadcmd's own runner imports os into __main__, and several preludes
+      // assume it; a fresh job dict has to seed it explicitly.
+      'import sys, json, traceback, os',
+      `_BEGIN = ${JSON.stringify(BEGIN)}`,
+      `_END = ${JSON.stringify(END)}`,
+      'for line in sys.stdin:',
+      '    try:',
+      '        job = json.loads(line)',
+      '    except Exception:',
+      '        continue',
+      '    g = {"__name__": "__cad_job__", "os": os}',
+      '    try:',
+      '        exec(compile(job.get("code", ""), "<cad-job>", "exec"), g)',
+      '    except BaseException:',
+      '        # Same payload shape a raising script prints, so the caller sees one',
+      '        # failure path whether the kernel is cold or resident. The emit is',
+      '        # itself guarded: a non-UTF8 stdout made json.dumps(arr) raise here,',
+      '        # which killed the worker and looked like a kernel crash to callers.',
+      '        try:',
+      '            _payload = _BEGIN + json.dumps({"ok": False, "traceback": traceback.format_exc()}) + _END + "\\n"',
+      '        except BaseException:',
+      '            _payload = _BEGIN + "{\\"ok\\": false, \\"error\\": \\"worker could not encode the traceback\\"}" + _END + "\\n"',
+      '        sys.stdout.write(_payload)',
+      '    try:',
+      '        sys.stdout.flush()',
+      '    except BaseException:',
+      '        pass',
+    ].join('\n')
+    // freecadcmd refuses /dev/stdin ("File format not supported"); give it a
+    // real file in the OS temp dir and keep stdin for the job stream.
+    const wdir = join(tmpdir(), 'cad-studio-worker')
+    mkdirSync(wdir, { recursive: true })
+    const wpath = join(wdir, 'worker.py')
+    writeFileSync(wpath, py, 'utf8')
+    const child = spawn(bin, [wpath], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      env: { ...process.env, PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8' },
+    })
+    const w = { child, pending: [], buf: '', errBuf: '' }
+    // The kernel is long-lived, but a caller that only wanted one job must still
+    // be able to exit (harness.mjs and scene-worker.mjs are exactly that case):
+    // detach the pipes from the parent's event loop; data keeps flowing while
+    // any other handle (the HTTP server) is alive.
+    child.unref()
+    child.stdin.unref?.()
+    child.stdout.unref?.()
+    child.stderr.unref?.()
+    child.stdout.on('data', (b) => {
+      w.buf += b
+      this._drainWorker(w)
+    })
+    child.stderr.on('data', (b) => {
+      w.errBuf = (w.errBuf + b).slice(-8000)
+    })
+    const die = () => {
+      const dead = this.worker === w
+      if (dead) this.worker = null
+      for (const p of w.pending.splice(0)) p.resolve({ rc: -1, out: '', err: w.errBuf || 'worker exited' })
+    }
+    child.on('close', die)
+    child.on('error', (e) => {
+      w.errBuf += String(e?.message ?? e)
+      die()
+    })
+    this.worker = w
+    return w
+  }
+
+  _drainWorker(w) {
+    const done = (p, out, err) => {
+      w.pending.splice(w.pending.indexOf(p), 1)
+      clearTimeout(p.timer)
+      p.resolve({ rc: 0, out, err })
+    }
+    while (w.buf) {
+      const job = w.pending[0]
+      if (!job) break
+      if (job.kind === 'exec') {
+        const at = w.buf.indexOf(END)
+        if (at < 0) break
+        const out = w.buf.slice(0, at + END.length)
+        w.buf = w.buf.slice(at + END.length)
+        done(job, out, '')
+      }
+    }
+  }
+
+  /** Send one wrapped job to the resident kernel; falls back to a fresh spawn. */
+  _runResident(bin, wrapped, timeoutMs) {
+    return new Promise((resolvePromise) => {
+      let w
+      try {
+        w = this._startWorker(bin)
+      } catch (error) {
+        resolvePromise({ rc: -1, out: '', err: String(error?.message ?? error), workerMissing: true })
+        return
+      }
+      const entry = { kind: 'exec', resolve: resolvePromise, timer: null }
+      entry.timer = setTimeout(() => {
+        // A hung kernel is worse than a cold start: kill it, let the caller
+        // fall back, and let the next job boot a clean one.
+        this.killWorker()
+        resolvePromise({ rc: -1, out: '', err: `job timed out after ${timeoutMs} ms (kernel killed)` })
+      }, timeoutMs)
+      w.pending.push(entry)
+      try {
+        w.child.stdin.write(JSON.stringify({ code: wrapped }) + '\n')
+      } catch (error) {
+        this.killWorker()
+        resolvePromise({ rc: -1, out: '', err: String(error?.message ?? error) })
+      }
+    })
+  }
+
+  /** Cold path: write the job to a file and spawn a fresh kernel. */
+  async _runOneShot(bin, wrapped, timeoutMs) {
+    const dir = await mkdtemp(join(tmpdir(), 'cad-studio-'))
+    const script = join(dir, 'job.py')
+    await writeFile(script, wrapped, 'utf8')
+    try {
+      return await new Promise((resolvePromise) => {
+        const child = spawn(bin, [script], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, PYTHONUNBUFFERED: '1' } })
+        let out = ''
+        let err = ''
+        const timer = setTimeout(() => killTree(child), timeoutMs)
+        child.stdout.on('data', (b) => { out += b })
+        child.stderr.on('data', (b) => { err += b })
+        child.on('close', (rc) => {
+          clearTimeout(timer)
+          resolvePromise({ rc, out, err })
+        })
+        child.on('error', (e) => {
+          clearTimeout(timer)
+          resolvePromise({ rc: -1, out, err: String(e?.message ?? e) })
+        })
+      })
+    } finally {
+      if (!process.env.CAD_KEEP_JOB) await rm(dir, { recursive: true, force: true }).catch(() => {})
+    }
+  }
+
   async run(code, { title, publishHint = true, publish = true, meta = null, docKey = '', sceneId = '', source = null } = {}) {
     const bin = this.refresh()
     if (!bin) {
@@ -2102,8 +2310,6 @@ class FreeCadBridge {
         : 'freecadcmd not found; set freecadPath in the plugin config' }
     }
     const cfg = this.getConfig()
-    const dir = await mkdtemp(join(tmpdir(), 'cad-studio-'))
-    const script = join(dir, 'job.py')
     // Models reach for `scene = box` far more often than for `__out["scene"]`, and a
     // silent no-publish makes them claim success that never happened. Accept both:
     // any shape bound to scene/shape/result is tessellated and published.
@@ -2124,24 +2330,25 @@ if not (isinstance(globals().get("__out"), dict) and __out.get("scene")):
 `
     const wrapped = `${code}\n${autoScene}\nimport json as __json\n_payload = __out if "__out" in globals() else {"ok": True}
 print("${BEGIN}" + __json.dumps(_safe(_payload)) + "${END}", flush=True)\n`
-    await writeFile(script, wrapped, 'utf8')
-    try {
-      const result = await new Promise((resolvePromise) => {
-        const child = spawn(bin, [script], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, PYTHONUNBUFFERED: '1' } })
-        let out = ''
-        let err = ''
-        const timer = setTimeout(() => killTree(child), cfg.timeoutMs)
-        child.stdout.on('data', (b) => { out += b })
-        child.stderr.on('data', (b) => { err += b })
-        child.on('close', (rc) => {
-          clearTimeout(timer)
-          resolvePromise({ rc, out, err })
-        })
-        child.on('error', (e) => {
-          clearTimeout(timer)
-          resolvePromise({ rc: -1, out, err: String(e?.message ?? e) })
-        })
-      })
+    const reuse = cfg.reuseWorker !== false && process.platform !== 'win32'
+    let result
+    if (reuse) {
+      this.workerJobs += 1
+      if (this.worker && this.workerJobs > (Number(cfg.workerMaxJobs) || 400)) {
+        // A long-lived kernel accumulates documents; recycle before that is a
+        // problem rather than after.
+        this.killWorker()
+      }
+      result = await this._runResident(bin, wrapped, cfg.timeoutMs)
+      if (result.workerMissing || /worker exited|worker killed/.test(String(result.err))) {
+        // The resident kernel died (OCC crash, OOM, container restart). Never
+        // surface that as a script failure: boot one and run the job once.
+        result = await this._runOneShot(bin, wrapped, cfg.timeoutMs)
+      }
+    } else {
+      result = await this._runOneShot(bin, wrapped, cfg.timeoutMs)
+    }
+    {
       const stdoutStart = result.out.indexOf(BEGIN)
       // Everything before the marker is the script's own print() output: a
       // diagnostic channel that used to be dropped on the floor.
@@ -2167,6 +2374,15 @@ print("${BEGIN}" + __json.dumps(_safe(_payload)) + "${END}", flush=True)\n`
           const hit = /<script>", line (\d+)/.exec(value.traceback)
           if (hit) value.line = Number(hit[1])
           value.traceback = value.traceback.slice(-4000)
+          // Resident kernels report exceptions as a payload instead of dying, so
+          // the cold path's decoding (FreeCAD raises OCCException("Unknown
+          // extension") and the wrapper line is noise) has to run here too.
+          if (value.ok === false && !value.error) {
+            const message = workerError(value.traceback) ?? freecadException(value.traceback)
+            if (message) value.error = message
+            const hint = hintForException(message)
+            if (hint) value.hint = hint
+          }
         }
       } catch (error) {
         return { ok: false, error: `helper returned non-JSON: ${String(error?.message ?? error)}`, raw: payload.slice(0, 500) }
@@ -2187,17 +2403,14 @@ print("${BEGIN}" + __json.dumps(_safe(_payload)) + "${END}", flush=True)\n`
       const clean = { ok: true, ...value }
       if (printed) clean.stdout = printed.length > 4000 ? printed.slice(-4000) : printed
       clean.published = Boolean(clean.sceneId)
-      if (!clean.published && publishHint) {
+      if (!clean.published && publishHint && !clean.hint) {
         clean.hint = 'nothing published: bind the shape you want shown to a `scene` variable (or __out["scene"])'
       }
       const errTail = result.err.slice(-2000)
       if (errTail) clean.stderr = errTail
+      else if (typeof clean.traceback === 'string' && clean.traceback) clean.stderr = clean.traceback
       else delete clean.stderr
       return clean
-    } finally {
-      // CAD_KEEP_JOB keeps the scratch dir so a failing script can be read back
-      // and diffed; it is off unless explicitly set.
-      if (!process.env.CAD_KEEP_JOB) await rm(dir, { recursive: true, force: true }).catch(() => {})
     }
   }
 }
@@ -3407,6 +3620,33 @@ __out = dict(globals().get("__out") or {})
 __out["files"] = _checks
 `
         : ''
+      // #46 item 46.3: an allowlist, not a blacklist. The tool advertises a
+      // modelling sandbox; a bare `import subprocess` turns it into a shell and
+      // the panel copy runs on the same box as the agent. Deny by default, name
+      // what is allowed, and catch the __import__/importlib escape hatch too.
+      const RUN_IMPORTS = new Set(['Part', 'Import', 'Mesh', 'MeshPart', 'FreeCAD', 'Draft',
+        'Sketcher', 'PartDesign', 'math', 'json', 'statistics', 'itertools', 'functools',
+        'datetime', 're', 'collections', 'copy'])
+      const importFind = []
+      const importRe = /^[ \t]*(?:from[ \t]+([A-Za-z_][\w.]*)[ \t]+import|import[ \t]+([^\n]+))/gm
+      let im
+      while ((im = importRe.exec(args.code))) {
+        if (im[1]) {
+          const top = im[1].split('.')[0]
+          if (!RUN_IMPORTS.has(top)) importFind.push(im[1])
+        } else {
+          for (const mod of im[2].split(',').map((x) => x.trim().split(/\s+as\s+/)[0]).filter(Boolean)) {
+            const top = mod.split('.')[0]
+            if (!RUN_IMPORTS.has(top)) importFind.push(mod)
+          }
+        }
+      }
+      if (importFind.length) {
+        return { ok: false, error: `run 只允许这些模块：${[...RUN_IMPORTS].join(', ')}。被拒：${[...new Set(importFind)].join(', ')}（FreeCAD 写文件用 Part.export / Import.export；要跑 shell 请用 bash）` }
+      }
+      if (/__import__\s*\(|importlib/.test(args.code)) {
+        return { ok: false, error: 'run 不允许 __import__/importlib 动态导入：白名单只对 import 语句生效，动态导入会绕过它' }
+      }
       const out = await bridge.run(`${PRELUDE}\n${args.code}\n${guard}`, {
         title: args.title,
         publish: args.publish !== false,
@@ -4197,6 +4437,7 @@ ${pair ? `    __out["distance"] = round((FreeCAD.Vector(${JSON.stringify(from)})
         code: { type: 'string', description: 'FreeCAD Python that binds `scene` or `export_shapes`.' },
         model: { type: 'string', description: 'Saved document name (check the geometry without exporting a file first).' },
         minVolume: { type: 'number', description: 'Flag solids below this volume in mm3 as suspicious (default 0.001).' },
+        minWall: { type: 'number', description: 'Opt-in thin-wall check (mm): flag parallel planar faces closer than this (default 0 = off). A 0.4 mm wall prints as a gap, not a wall.' },
       },
       additionalProperties: false,
     },
@@ -4204,9 +4445,10 @@ ${pair ? `    __out["distance"] = round((FreeCAD.Vector(${JSON.stringify(from)})
       schema: { type: 'object', properties: { ok: { type: 'boolean' }, problems: { type: 'array', items: { type: 'string' } } } },
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
-    execute: async ({ source, code, model, assembly, minVolume }) => {
+    execute: async ({ source, code, model, assembly, minVolume, minWall }) => {
       if (!source && !code && !model && !assembly) return { ok: false, error: 'pass source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
       const floor = Number.isFinite(minVolume) ? Number(minVolume) : 0.001
+      const wall = Number.isFinite(minWall) && Number(minWall) > 0 ? Number(minWall) : 0
       const srcInfo = await srcFrom({ source, code, model, assembly })
       if (!srcInfo) return { ok: false, error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
       if (srcInfo.error) return failFrom(srcInfo)
@@ -4216,6 +4458,7 @@ ${pair ? `    __out["distance"] = round((FreeCAD.Vector(${JSON.stringify(from)})
       // so a file that opens and has faces can still be unprintable. Say it here.
       const py = `${PRELUDE}
 ${src}
+__wall = ${JSON.stringify(wall)}
 _problems = []
 _items = []
 if not _shapes:
@@ -4241,6 +4484,51 @@ for _i, _s in enumerate(_shapes):
                 _nm += 1
     except Exception:
         _nm = -1
+    # Opt-in thin wall (#46 item 46.4): parallel opposite planar faces closer
+    # than minWall. Plane pairs are cheap; the shared-patch condition is a bbox
+    # overlap (necessary, not sufficient), so the message says 疑似, not 确定.
+    _thin = []
+    if __wall > 0.0:
+        _planes = []
+        for _f in _s.Faces:
+            try:
+                if type(_f.Surface).__name__ != "Plane":
+                    continue
+                _n = _f.normalAt(0.001, 0.001)
+                _planes.append((_n, _n.dot(_f.CenterOfMass), _f.BoundBox))
+            except Exception:
+                continue
+        if len(_planes) > 800:
+            _planes = []
+        for _a in range(len(_planes)):
+            if len(_thin) >= 20:
+                break
+            _n1, _d1, _b1 = _planes[_a]
+            for _b in range(_a + 1, len(_planes)):
+                _n2, _d2, _b2 = _planes[_b]
+                if _n1.dot(_n2) > -0.999:
+                    continue
+                _gap = abs(_d1 + _d2)
+                if _gap <= 1e-9 or _gap >= __wall:
+                    continue
+                # Facing patches only: overlap the two bounding boxes on the two
+                # axes lying IN the wall, not on the normal axis (they are apart
+                # there by construction -- a plain 3-axis AABB test excluded
+                # every real pair, found while testing a 0.4 mm plate).
+                _facing = True
+                for _k in range(3):
+                    if abs(_n1[_k]) > 0.5:
+                        continue
+                    _lo1 = _b1.XMin if _k == 0 else (_b1.YMin if _k == 1 else _b1.ZMin)
+                    _hi1 = _b1.XMax if _k == 0 else (_b1.YMax if _k == 1 else _b1.ZMax)
+                    _lo2 = _b2.XMin if _k == 0 else (_b2.YMin if _k == 1 else _b2.ZMin)
+                    _hi2 = _b2.XMax if _k == 0 else (_b2.YMax if _k == 1 else _b2.ZMax)
+                    if _hi1 < _lo2 or _hi2 < _lo1:
+                        _facing = False
+                        break
+                if not _facing:
+                    continue
+                _thin.append(round(_gap, 3))
     _item = {
         "index": _i,
         "type": str(_s.ShapeType),
@@ -4253,6 +4541,7 @@ for _i, _s in enumerate(_shapes):
         "edges": len(_s.Edges),
         "valid": bool(_s.isValid()),
         "closed": not _open,
+        "thinWalls": _thin,
     }
     _items.append(_item)
     _tag = "shape #%d" % _i
@@ -4266,6 +4555,9 @@ for _i, _s in enumerate(_shapes):
         _problems.append("%s 有 %d 个外壳未闭合：不是水密体，打印/布尔会漏" % (_tag, len(_open)))
     if _nm > 0:
         _problems.append("%s 有 %d 条边界/非流形边（正常实体每条边恰有 2 个面）" % (_tag, _nm))
+    if _thin:
+        _problems.append("%s 有疑似薄壁：%s mm 的平行平面间距（%d 处，见 solids[].thinWalls）" % (
+            _tag, ",".join(str(x) for x in sorted(set(_thin))), len(_thin)))
 __out = {
     "ok": len(_problems) == 0,
     "checked": len(_items),

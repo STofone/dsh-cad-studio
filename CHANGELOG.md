@@ -1,3 +1,14 @@
+## 0.46.0
+
+兑现 0.45.2 时自己揽下的四件后续（[#46](https://github.com/STofone/dsh-cad-studio/issues/46)）：
+
+- **`run` 复用常驻 `freecadcmd` 内核**：默认开启（`reuseWorker`，Windows 除外），省掉每个任务约 1 秒冷启动；任务 globals 仍全新，脚本互不可见。内核异常退出自动降级一次性进程并在下一次调用重建，`workerMaxJobs`（默认 400）限制单个内核跑多少任务后回收。`CAD_STUDIO_REUSE_WORKER=0` 可关。
+- **`run` 增加模块白名单**：只放行 `Part` / `Import` / `Mesh` / `MeshPart` / `FreeCAD` / `Draft` / `Sketcher` / `PartDesign` 与 `math` / `json` / `statistics` / `itertools` / `functools` / `datetime` / `re` / `collections` / `copy`；`os` / `subprocess` / `socket` 以及 `__import__` 直接拒绝（脚本跑在长期驻留的内核里，能开网络和文件的 API 也不该暴露给提示词）。
+- **`check` 新增 `minWall`（默认 0 = 关）**：成对平行平面的间距低于阈值时进 `problems` 与 `thinWalls`；面数 >800 的复杂件跳过（启发式，不是精确厚度分析）。
+- **出图金标准测试**：harness 把 `sheet.target` 的 SVG 视图按毫米坐标光栅化，在轮廓内逐像素核对宽度（传入外轮廓，实测挡住部分的宽度）、圆心坐标与虚线图案，并核对两块挡板与一个中心孔的相对投影位置；配一条“轻微偏移必须变红”的变异牙（把一行 polyline 平移 6 mm，防止断言恒真）。这一步同时抓出并修掉 `sheet` 的两个真错误：模板里 `translate(x y)` 与嵌套 `scale` 的书写顺序与 SVG 语义相反（`transform` 按书写顺序从右往左作用），以及变换解析只保留最后一个目标、套嵌 `<g transform>` 时丢掉父级。
+- 内核细节：`os` 注入 job globals（prelude 依赖）、`PYTHONIOENCODING=utf-8`、worker 回包自身 try/except（防编码异常把内核打死）、`workerError()` 把 OCC 的 `sErrMsg` 与 `RuntimeError: x` 解成人类可读的 `error`，不再把整段 traceback 当错误。
+- README 同步：回归 536 → 560；配置表补 `reuseWorker` / `workerMaxJobs`；补一条内核/白名单/最小壁厚的使用说明。
+
 ## 0.45.2
 
 出图闭环（[#42](https://github.com/STofone/dsh-cad-studio/issues/42)）：agent 第一次能「看见」自己出的图，装配图能直接下单。
