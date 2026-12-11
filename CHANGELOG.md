@@ -1,3 +1,14 @@
+## 0.46.1
+
+修 0.46.0 的两处回归（[#48](https://github.com/STofone/dsh-cad-studio/issues/48)、[#49](https://github.com/STofone/dsh-cad-studio/issues/49)）：
+
+- **`preview` 主路径恢复**：`source` / `model` / `assembly` 分支调了一个不存在的 `tools.get()`，必抛 ReferenceError；改为直接调用 `sheet` 的实现。顺便修掉「毫米尺寸 SVG 按 96dpi 渲染、默认宽度只截左上一块」：现在先包一层 `<img width=…>` 再截图，`width` 就是整张图的宽度（A4 1200 → 1200×848，图框标题栏完整）。
+- **`check` 不再把圆柱面接缝当边界边**：seam 边只属于一个面，但它是参数域接缝不是破洞；之前带孔零件一律报「4 条边界/非流形边」。`nonManifoldEdges` 与新增的 `boundaryEdges` 分开报，开口壳仍能抓。
+- **孔位标注只认通孔**：圆角柱面（部分圆柱）与内腔（底座封住）不再被标成 `Ø16 通孔` / `1×Ø80 通孔`。判据改为「面面积 = 2πrh 整圆」+「轴线全段无材料」。
+- **`section.rings[].center` 改用面积质心**：原来取采样顶点平均，100×60 矩形报 `[60,36]`；现在 `[50,30]`。
+- 小项：`materials` 键匹配不到 BOM 时给 `warn`；装配标题栏材料未显式给时写「见明细表」；`package.json` 描述里的工具数改成 28。
+- 回归：565 断言全过（Windows 本机竞态下的历史脏数据会污染计数，dev 容器 /tmp 干净跑才是准的）。
+
 ## 0.46.0
 
 兑现 0.45.2 时自己揽下的四件后续（[#46](https://github.com/STofone/dsh-cad-studio/issues/46)）：

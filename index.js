@@ -3990,7 +3990,7 @@ else:
     },
   })
 
-  tool({
+  const sheetToolDef = {
     name: 'cad_studio_sheet',
     description: 'Write a drawing sheet you can hand to a shop: sheet frame, title block, arranged HLR views (first- or third-angle), overall dimensions in mm, SVG (and optional DXF). Views are oriented to the usual convention (front = width x height, top = width x depth, right = depth x height) by measuring the projection basis instead of assuming it.',
     parameters: {
@@ -4264,6 +4264,42 @@ else:
                     if _r <= 1e-6:
                         continue
                     _c = _surf.Center
+                    _ax = _surf.Axis
+                    # A full cylinder only. isUClosed() is true even for the
+                    # quarter patch a corner fillet leaves behind, so compare
+                    # the face area with 2*pi*r*h instead (issue #49: r8 corner
+                    # fillets came out as "Ø16 通孔").
+                    try:
+                        _fb = _f.BoundBox
+                        _h = (_fb.XLength * abs(_ax.x) + _fb.YLength * abs(_ax.y) + _fb.ZLength * abs(_ax.z))
+                        _want_area = 2.0 * 3.141592653589793 * _r * _h
+                        if _h <= 1e-9 or abs(float(_f.Area) - _want_area) > 1e-3 * _want_area:
+                            continue
+                    except Exception:
+                        continue
+                    # Through only: a line down the axis must cross air the
+                    # whole way. A blind cavity has material under its floor,
+                    # and a cup's inner wall is capped by its base.
+                    try:
+                        _t0 = 1e18
+                        _t1 = -1e18
+                        for _cx3 in (_bb.XMin, _bb.XMax):
+                            for _cy3 in (_bb.YMin, _bb.YMax):
+                                for _cz3 in (_bb.ZMin, _bb.ZMax):
+                                    _t = (_cx3 - _c.x) * _ax.x + (_cy3 - _c.y) * _ax.y + (_cz3 - _c.z) * _ax.z
+                                    _t0 = min(_t0, _t)
+                                    _t1 = max(_t1, _t)
+                        _through = True
+                        for _k in range(21):
+                            _t = _t0 - 0.5 + (_t1 - _t0 + 1.0) * _k / 20.0
+                            _p = Vector(_c.x + _ax.x * _t, _c.y + _ax.y * _t, _c.z + _ax.z * _t)
+                            if _shape.isInside(_p, 1e-6, True):
+                                _through = False
+                                break
+                    except Exception:
+                        _through = False
+                    if not _through:
+                        continue
                     _u = _c.x if _v != "right" else _c.y
                     _w0 = _c.z if _v in ("front", "right") else _c.y
                     _sx = _px0 + (_u - _minu) * _scale
@@ -4275,7 +4311,7 @@ else:
                     _cl = 2.4
                     _hsvg.append('<g stroke="#111" fill="none" stroke-width="0.2"><path d="M %r %r L %r %r"/><path d="M %r %r L %r %r"/></g>' % (
                         _sx - _cl, _sy, _sx + _cl, _sy, _sx, _sy - _cl, _sx, _sy + _cl))
-                    _holes.append({"view": _v, "x": round(_sx, 2), "y": round(_sy, 2), "diameter": round(2.0 * _r, 2)})
+                    _holes.append({"view": _v, "x": round(_sx, 2), "y": round(_sy, 2), "diameter": round(2.0 * _r, 2), "through": True})
             # one callout per (view, diameter) rounded to 0.1 mm
             _groups = {}
             for _h in _holes:
@@ -4302,6 +4338,10 @@ else:
         _title = str(${JSON.stringify(typeof title === 'string' ? title : '')}) or os.path.splitext(os.path.basename(${JSON.stringify(target)}))[0]
         _number = str(${JSON.stringify(typeof number === 'string' ? number : '')})
         _material = str(${JSON.stringify(typeof material === 'string' ? material : '')})
+        if _INS and not _material:
+            # An assembly has no single material: point at the per-part BOM
+            # instead of a misleading "-" (issue #49 minor item).
+            _material = "见明细表"
         _scale_txt = ("1:%g" % round(1.0 / _scale, 4)) if _scale < 1.0 else (("%g:1" % _scale) if _scale > 1.0 else "1:1")
         _tb = ['<g stroke="#111" fill="none" stroke-width="0.4">'
                '<rect x="%r" y="%r" width="%r" height="%r"/>'
@@ -4364,9 +4404,20 @@ __out = {"ok": True, "path": _side, "bytes": os.path.getsize(_side)}
         const d = await bridge.run(py2, { title: `sheet dxf → ${side}`, publish: false, publishHint: false })
         if (d && d.ok) out.dxf = { path: d.path, bytes: d.bytes }
       }
+      if (out && out.ok && Object.keys(matMap).length) {
+        // materials is keyed by the part name in the BOM; a Chinese label that
+        // matches nothing used to be dropped without a word (issue #49).
+        const known = new Set((out.bom || []).map((r) => String(r?.name ?? r?.part ?? '')))
+        const unknown = Object.keys(matMap).filter((k) => !known.has(k))
+        if (unknown.length) {
+          const w = `materials 里这些名字没进 BOM：${unknown.join('、')}（键必须是 BOM 里的零件名，装配实例名不算）`
+          out.warn = out.warn ? `${out.warn}；${w}` : w
+        }
+      }
       return out
     },
-  })
+  }
+  tool(sheetToolDef)
 
   tool({
     name: 'cad_studio_measure',
@@ -4476,11 +4527,61 @@ for _i, _s in enumerate(_shapes):
     # Boundary/non-manifold edges: a watertight solid has exactly two faces per
     # edge. One ancestor means a hole in the skin, three or more means a T-joint
     # that confuses slicers -- both are invisible in a volume or a face count.
+    # A seam is the parametric edge where a closed surface (a cylinder's u
+    # wrap) joins to itself: it belongs to exactly one face, but it is not a
+    # hole in the skin. Counting it as boundary made every drilled part fail
+    # (issue #49: 4 holes -> "4 boundary/non-manifold edges").
+    def _is_seam(_e):
+        try:
+            if type(_e.Curve).__name__ != "Line":
+                return False
+            _vs = _e.Vertexes
+            if len(_vs) < 2:
+                return False
+            _p0 = _vs[0].Point
+            _p1 = _vs[-1].Point
+            for _f in _s.Faces:
+                _sf = getattr(_f, "Surface", None)
+                if _sf is None or type(_sf).__name__ not in ("Cylinder", "Cone", "Sphere"):
+                    continue
+                try:
+                    if not _sf.isUClosed():
+                        continue
+                except Exception:
+                    continue
+                if type(_sf).__name__ == "Cylinder":
+                    _base = _sf.Center
+                    _ax = _sf.Axis
+                    _r = float(_sf.Radius)
+                else:
+                    _base = _sf.Center
+                    _ax = _sf.Axis
+                    _r = float(getattr(_sf, "Radius", 0.0))
+                if _r <= 0.0:
+                    continue
+
+                def _on(_p):
+                    _d = Vector(_p.x - _base.x, _p.y - _base.y, _p.z - _base.z)
+                    _t = _d.dot(_ax)
+                    _perp = Vector(_d.x - _ax.x * _t, _d.y - _ax.y * _t, _d.z - _ax.z * _t)
+                    return abs(_perp.Length - _r) < 1e-4
+                if _on(_p0) and _on(_p1):
+                    return True
+            return False
+        except Exception:
+            return False
     _nm = 0
+    _bd = 0
     try:
         for _e in _s.Edges:
             _n = len(_s.ancestorsOfType(_e, Part.Face))
-            if _n != 2:
+            if _n == 2:
+                continue
+            if _n == 1 and _is_seam(_e):
+                continue
+            if _n == 1:
+                _bd += 1
+            else:
                 _nm += 1
     except Exception:
         _nm = -1
@@ -4533,6 +4634,7 @@ for _i, _s in enumerate(_shapes):
         "index": _i,
         "type": str(_s.ShapeType),
         "nonManifoldEdges": _nm,
+        "boundaryEdges": _bd,
         "volume": round(_vol, 3),
         "area": round(float(_s.Area or 0.0), 3),
         "solids": len(_s.Solids),
@@ -4553,8 +4655,10 @@ for _i, _s in enumerate(_shapes):
         _problems.append("%s 没有实体（只有面/壳）" % _tag)
     if _open:
         _problems.append("%s 有 %d 个外壳未闭合：不是水密体，打印/布尔会漏" % (_tag, len(_open)))
+    if _bd > 0:
+        _problems.append("%s 有 %d 条边界边（正常实体每条边恰有 2 个面）" % (_tag, _bd))
     if _nm > 0:
-        _problems.append("%s 有 %d 条边界/非流形边（正常实体每条边恰有 2 个面）" % (_tag, _nm))
+        _problems.append("%s 有 %d 条非流形边（超过 2 个面共用）" % (_tag, _nm))
     if _thin:
         _problems.append("%s 有疑似薄壁：%s mm 的平行平面间距（%d 处，见 solids[].thinWalls）" % (
             _tag, ",".join(str(x) for x in sorted(set(_thin))), len(_thin)))
@@ -4953,10 +5057,17 @@ else:
     const W = Math.max(200, Math.round(Number(width) > 0 ? Math.min(4000, Number(width)) : 1200))
     const H = Math.max(200, Math.round((W * Number(mh[1])) / Number(mw[1])))
     mkdirSync(dirname(target), { recursive: true })
+    // A millimetre-sized SVG opened directly renders at 96 dpi (1 mm = 3.78 px),
+    // so a 420 mm sheet comes out ~1587 px wide and a 1200 px window crops it.
+    // Wrapping it in an <img> with an explicit CSS width makes the window
+    // decide the scale, so "width: 1200" means the whole sheet fits.
+    const wrap = target.replace(/\.png$/i, '') + '-wrap.html'
+    const srcUrl = `file://${resolve(svgPath).replace(/\\/g, '/')}`
+    writeFileSync(wrap, `<!doctype html><meta charset="utf-8"><body style="margin:0;overflow:hidden;background:#fff"><img src="${srcUrl}" style="width:${W}px;height:${H}px;display:block"></body>`)
     const args = ['--headless=new', '--disable-gpu', '--no-sandbox', '--disable-dev-shm-usage',
       '--hide-scrollbars', '--force-device-scale-factor=1', '--default-background-color=FFFFFFFF',
       `--window-size=${W},${H}`, `--screenshot=${target}`,
-      `file://${resolve(svgPath).replace(/\\/g, '/')}`]
+      `file://${resolve(wrap).replace(/\\/g, '/')}`]
     const code = await new Promise((done) => {
       const child = spawn(browser, args, { stdio: 'ignore' })
       const timer = setTimeout(() => { try { child.kill('SIGKILL') } catch {} done(124) }, 120000)
@@ -4998,7 +5109,7 @@ else:
       if (!svgPath) {
         if (!source && !model && !assembly) return { ok: false, code: 'file_missing', error: '给 svg，或者 source / model / assembly 三选一' }
         const tmp = join(tmpdir(), `cad-preview-${process.pid}-${Date.now()}.svg`)
-        const sheet = await tools.get('cad_studio_sheet').execute({
+        const sheet = await sheetToolDef.execute({
           source, model, assembly, target: tmp, size: size ?? 'A4', title,
         }, {})
         if (!sheet?.ok) return { ok: false, code: sheet?.code ?? 'kernel_failed', error: sheet?.error ?? 'sheet 出图失败' }
@@ -5072,7 +5183,18 @@ else:
                 _p = float(_w.Length)
             except Exception:
                 _p = 0.0
-            _raw.append({"pts": _pts, "area": _a, "perimeter": _p})
+            _cen = None
+            try:
+                _fc = Part.Face(_w).CenterOfMass
+                if _AX == "X":
+                    _cen = (_fc.y, _fc.z)
+                elif _AX == "Y":
+                    _cen = (_fc.x, _fc.z)
+                else:
+                    _cen = (_fc.x, _fc.y)
+            except Exception:
+                _cen = None
+            _raw.append({"pts": _pts, "area": _a, "perimeter": _p, "cen": _cen})
 
     def _uv(_p, _ax):
         return (_p.y, _p.z) if _ax == "X" else ((_p.x, _p.z) if _ax == "Y" else (_p.x, _p.y))
@@ -5103,9 +5225,15 @@ else:
         _hole = (_depth % 2) == 1
         _area += (-_raw[_i]["area"] if _hole else _raw[_i]["area"])
         _per += _raw[_i]["perimeter"]
-        _n = float(len(_polys[_i]))
-        _cx = sum(_p[0] for _p in _polys[_i]) / _n
-        _cy = sum(_p[1] for _p in _polys[_i]) / _n
+        if _raw[_i]["cen"] is not None:
+            # Area centroid of the section face. Averaging sampled vertices
+            # skews towards whichever side got more samples (issue #49: a
+            # 100x60 rectangle reported centre [60, 36] instead of [50, 30]).
+            _cx, _cy = _raw[_i]["cen"]
+        else:
+            _n = float(len(_polys[_i]))
+            _cx = sum(_p[0] for _p in _polys[_i]) / _n
+            _cy = sum(_p[1] for _p in _polys[_i]) / _n
         _rings.append({"area": round(_raw[_i]["area"], 3), "perimeter": round(_raw[_i]["perimeter"], 3),
                        "center": [round(_cx, 2), round(_cy, 2)], "hole": bool(_hole)})
     __out = {"ok": True, "axis": _AX, "at": _AT, "loops": len(_loops),

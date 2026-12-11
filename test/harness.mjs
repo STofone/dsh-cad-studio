@@ -2345,9 +2345,42 @@ endsolid t
   ok('check: a closed solid has no boundary/non-manifold edges',
     chkBox.ok === true && chkBox.solids?.[0]?.nonManifoldEdges === 0, JSON.stringify(chkBox.solids?.[0]))
   ok('check: an open shell reports its boundary edges',
-    chkOpen.ok === false && chkOpen.solids?.[0]?.nonManifoldEdges > 0 &&
+    chkOpen.ok === false && chkOpen.solids?.[0]?.boundaryEdges > 0 &&
     (chkOpen.problems || []).some((t) => /非流形|边界/.test(t)), JSON.stringify(chkOpen.problems))
 
+  // #49: a cylindrical seam edge belongs to one face but is not a hole in the
+  // skin. Counting it as boundary made every drilled part fail.
+  const drilled = 'import Part\n_b = Part.makeBox(100, 60, 10)\nfor _x, _y in ((12,12),(88,48),(12,48),(88,12)):\n    _b = _b.cut(Part.makeCylinder(3, 10).translate(FreeCAD.Vector(_x, _y, 0)))\nscene = _b'
+  const chkDrilled = await call('cad_studio_check', { code: drilled })
+  ok('check: a drilled plate is watertight (a seam is not a boundary edge)',
+    chkDrilled.ok === true && chkDrilled.solids?.[0]?.nonManifoldEdges === 0 && chkDrilled.solids?.[0]?.boundaryEdges === 0,
+    JSON.stringify(chkDrilled.solids?.[0] || chkDrilled.problems))
+
+
+  // #49.2: a corner fillet is a partial cylinder; a cup's inner wall is capped
+  // by its base. Neither is a through hole.
+  const filletPlate = 'import Part\n_b = Part.makeBox(100, 60, 10)\n_ve = [e for e in _b.Edges if abs(e.Vertexes[0].Point.z - e.Vertexes[1].Point.z) > 9]\n_b = _b.makeFillet(8.0, _ve)\nfor _x, _y in ((30,30),(70,30)):\n    _b = _b.cut(Part.makeCylinder(3, 10).translate(FreeCAD.Vector(_x, _y, 0)))\nscene = _b'
+  const fSheet = await call('cad_studio_sheet', { target: join(TMPROOT, 'harness_fillet_holes.svg'), code: filletPlate, size: 'A4' })
+  ok('sheet: only the drilled holes are callouts, not the corner fillets',
+    fSheet.ok === true && (fSheet.holes || []).length === 2 && (fSheet.holes || []).every((h) => h.diameter === 6),
+    JSON.stringify(fSheet.holes))
+  const cup = 'import Part\n_c = Part.makeCylinder(40, 90)\n_i = Part.makeCylinder(34, 80).translate(FreeCAD.Vector(0, 0, 10))\nscene = _c.cut(_i)'
+  const cupSheet = await call('cad_studio_sheet', { target: join(TMPROOT, 'harness_cup.svg'), code: cup, size: 'A4' })
+  ok('sheet: a cup inner wall is not a through hole', cupSheet.ok === true && (cupSheet.holes || []).length === 0, JSON.stringify(cupSheet.holes))
+
+  // #49.3: the ring centre is the area centroid, not the sampled-vertex mean.
+  const secCentre = await call('cad_studio_section', { code: 'import Part\nscene = Part.makeBox(100, 60, 10)', axis: 'Z', at: 5 })
+  ok('section: the ring centre is the area centroid',
+    near(secCentre.rings?.[0]?.center?.[0] ?? -1, 50, 0.05) && near(secCentre.rings?.[0]?.center?.[1] ?? -1, 30, 0.05),
+    JSON.stringify(secCentre.rings?.[0]?.center))
+
+  // #48: the preview main path (source/model/assembly) must not throw; a
+  // mm-sized sheet is scaled to the requested width instead of cropped at
+  // 96 dpi. No browser in CI: the named failure is the accepted outcome.
+  const pvMain = await call('cad_studio_preview', { source: wide, target: join(TMPROOT, 'harness_preview_main.png'), width: 600 })
+  ok('preview: the main path renders or says which browser is missing',
+    (pvMain.ok === true && pvMain.width === 600 && existsSync(pvMain.image)) ||
+    (pvMain.ok === false && pvMain.code === 'no_browser'), JSON.stringify(pvMain).slice(0, 200))
   const missingAsm = await call('cad_studio_sheet', { assembly: 'no-such-asm', target: join(TMPROOT, 'nope.svg') })
   ok('errors: an unknown assembly comes back as assembly_not_found',
     missingAsm.ok === false && missingAsm.code === 'assembly_not_found', JSON.stringify(missingAsm).slice(0, 160))
