@@ -17,7 +17,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, statfsSync, unwatchFile, watchFile, writeFileSync } from 'node:fs'
 import { win32 as winPath, posix as posixPath } from 'node:path'
 import crypto from 'node:crypto'
-import { mkdtemp, mkdir, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { gzipSync } from 'node:zlib'
 import { fileURLToPath } from 'node:url'
@@ -1090,6 +1090,14 @@ class FreeCadBridge {
     this.scenes = new Map()
     this.latest = undefined
     this.seq = 0
+    // #51: two publishes (or a publish and a prune) that await between reading
+    // and writing state.json can each write a list that lacks the other's row,
+    // and only the *latest* scene's json was ever written — so a row that lost
+    // the race left a .dcs with no .json and could never come back. Publishes
+    // and persists now run one at a time, in call order.
+    this.publishChain = Promise.resolve()
+    this.persistChain = Promise.resolve()
+    this.seqRecovery = null
     this.history = []
     // Ids this process published since boot: a row that is neither here nor on
     // disk was deleted on purpose and must not be resurrected by the next write.
@@ -1185,7 +1193,77 @@ class FreeCadBridge {
     return byId
   }
 
-  async persist() {
+  /**
+   * Resume the scene counter above whatever is already on disk, once per
+   * process (#51). This used to be an inline flag set before the readdir: a
+   * second publish that arrived during the await saw `seqRecovered` true while
+   * `this.seq` was still 0, allocated scene-1, found no `scene-1.json`, and
+   * reused a number that belonged to an older scene. Awaiting the same promise
+   * makes every caller wait for the real recovery.
+   */
+  ensureSeqRecovered() {
+    this.seqRecovery ??= (async () => {
+      try {
+        const names = await readdir(join(FreeCadBridge.dataDir, 'scenes'))
+        for (const name of names) {
+          const hit = /^scene-(\d+)\.json$/.exec(name)
+          if (hit) this.seq = Math.max(this.seq, Number(hit[1]))
+        }
+      } catch {}
+    })()
+    return this.seqRecovery
+  }
+
+  /**
+   * Write one scene's payload file, carrying its list row (#51). The row used
+   * to be written only for `latest` inside persist(), so a row that lost a
+   * merge race left a .dcs with no .json — geometry no row can point at, and a
+   * model that disappears from the panel. Written to a temp file and renamed
+   * so a reader never sees half a scene.
+   */
+  async writeSceneJson(id, packed, row) {
+    const scenes = join(FreeCadBridge.dataDir, 'scenes')
+    await mkdir(scenes, { recursive: true })
+    const file = join(scenes, `${id}.json`)
+    const tmp = `${file}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`
+    await writeFile(tmp, JSON.stringify({ ...packed, row }), 'utf8')
+    await rename(tmp, file)
+  }
+
+  /** The list row that belongs beside a scene's payload (#51). */
+  rowForDisk(id) {
+    return this.history.find((row) => row.id === id) ?? undefined
+  }
+
+  /**
+   * Rewrite a scene payload (panel edit, joint re-place, doc patch) without
+   * losing the list row that rides in it since #51. The row comes from memory,
+   * or from the file itself when this process never published it.
+   */
+  async rewriteSceneFile(id, packed) {
+    let row = this.rowForDisk(id)
+    if (!row) {
+      try {
+        row = JSON.parse(await readFile(join(FreeCadBridge.dataDir, 'scenes', `${id}.json`), 'utf8'))?.row
+      } catch {}
+    }
+    await this.writeSceneJson(id, packed, row)
+  }
+
+  /**
+   * Persist, one call at a time (#51). persist() reads state.json, merges, and
+   * writes it back; two overlapping calls both read the same pre-state and the
+   * second write silently drops the first's row. The chain keeps call order
+   * without changing any caller.
+   */
+  persist() {
+    const run = () => this._persist()
+    const next = this.persistChain.then(run, run)
+    this.persistChain = next.then(() => {}, () => {})
+    return next
+  }
+
+  async _persist() {
     const dir = FreeCadBridge.dataDir
     await mkdir(join(dir, 'scenes'), { recursive: true })
     // Whatever an earlier process registered stays registered.
@@ -1243,7 +1321,10 @@ class FreeCadBridge {
     // A row restored from the pointer has no geometry in memory: writing it
     // back would store `null` over a perfectly good scene file.
     if (latest && latest.scene && typeof latest.scene === 'object') {
-      await writeFile(join(dir, 'scenes', `${latest.id}.json`), JSON.stringify(latest.scene), 'utf8')
+      // Carry the list row inside the payload (#51): a scene.json with no row
+      // is how orphaned geometry happens — the row falls out of state.json and
+      // nothing left on disk says which model/title it belonged to.
+      await this.writeSceneJson(latest.id, latest.scene, this.rowForDisk(latest.id))
     }
     // The pointer has to carry the same fields as a history row. It used to be
     // a trimmed {id,title,at}, and every consumer that read `latest.docKey`
@@ -1325,6 +1406,24 @@ class FreeCadBridge {
       const seen = new Set(this.history.map((h) => h.id))
       const merged = [...this.history, ...disk.filter((h) => !seen.has(h.id))]
       merged.sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')))
+      // A scene whose row fell out of state.json still has its payload on disk,
+      // and since #51 that payload carries the row itself. Recover it here so a
+      // merge race or a hand-pruned state.json cannot hide a model that was
+      // published (the orphaned scene-81.json this issue reported).
+      try {
+        const have = new Set(merged.map((h) => h.id))
+        for (const name of await readdir(join(FreeCadBridge.dataDir, 'scenes'))) {
+          const hit = /^(scene-\d+)\.json$/.exec(name)
+          if (!hit || have.has(hit[1])) continue
+          try {
+            const file = join(FreeCadBridge.dataDir, 'scenes', name)
+            const raw = JSON.parse(await readFile(file, 'utf8'))
+            const row = raw?.row?.id === hit[1] ? raw.row : await this.rowFromPayload(hit[1], raw, file)
+            if (row) { merged.push(row); have.add(hit[1]) }
+          } catch {}
+        }
+      } catch {}
+      merged.sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')))
       // One row per source file. Reopening a STEP used to append a row each
       // time, so the model picker filled up with identical entries.
       const bySource = new Set()
@@ -1378,23 +1477,23 @@ class FreeCadBridge {
    * same scene id, same list row, fresh geometry — instead of stacking a new
    * entry in the models list every time a joint is dragged.
    */
-  async publishScene(scene, title, session = this.currentSession ?? '', opts = {}) {
+  publishScene(scene, title, session = this.currentSession ?? '', opts = {}) {
+    // #51: publishes are serialized — id allocation, packScene and the
+    // history/persist write must see one another's results in call order.
+    const run = () => this._publishScene(scene, title, session, opts)
+    const next = this.publishChain.then(run, run)
+    this.publishChain = next.then(() => {}, () => {})
+    return next
+  }
+
+  async _publishScene(scene, title, session, opts) {
     if (session) this.lastSession = session
     const docKey = typeof opts.docKey === 'string' ? opts.docKey : ''
     await this.hydrateHistory()
     // Scene ids are the on-disk filenames: after a restart the counter must
     // resume above whatever is already published, or the first new scene would
     // overwrite an older one.
-    if (!this.seqRecovered) {
-      this.seqRecovered = true
-      try {
-        const names = await readdir(join(FreeCadBridge.dataDir, 'scenes'))
-        for (const name of names) {
-          const hit = /^scene-(\d+)\.json$/.exec(name)
-          if (hit) this.seq = Math.max(this.seq, Number(hit[1]))
-        }
-      } catch {}
-    }
+    await this.ensureSeqRecovered()
     let id = ''
     if (docKey) {
       const prev = this.history.find((h) => h.docKey === docKey)
@@ -1454,6 +1553,10 @@ class FreeCadBridge {
     // the history push has not landed yet, and trimming it here is what left
     // `latest.docKey` undefined for the panel (issue #15).
     this.latest = { ...stats, scene: packed }
+    // Write this scene's own payload with its row before persisting (#51):
+    // persist() only ever refreshes the newest scene's json, so a row that
+    // loses a merge must still have its geometry file and a row inside it.
+    await this.writeSceneJson(id, packed, stats)
     // Persist so a restarted process (and any stale route closure left by a
     // hot reload) still serves the newest scene.
     await this.persist()
@@ -1590,6 +1693,56 @@ class FreeCadBridge {
   }
 
   /**
+   * Best-effort row for a payload written before scene.json carried `row`
+   * (#51): a scene published by 0.46.x that lost its list row left only its
+   * packed geometry and `docKey` behind. Derive what the file can prove —
+   * volume from the parts, docKey as published, mtime as the publish time —
+   * so the model is visible again instead of reading as "missing". Returns
+   * null for a file with no geometry (a shell is not a scene).
+   */
+  async rowFromPayload(id, raw, file) {
+    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.parts) || !raw.parts.length) return null
+    let at = ''
+    try { at = (await stat(file)).mtime.toISOString() } catch {}
+    const docKey = typeof raw.docKey === 'string' ? raw.docKey : ''
+    let volume = 0
+    for (const p of raw.parts) if (Number.isFinite(p?.volume)) volume += p.volume
+    return {
+      id,
+      title: docKey ? docKey.replace(/^(?:model|asm):/, '') || id : id,
+      at,
+      session: '',
+      instances: Array.isArray(raw.instances) ? raw.instances.length : 0,
+      parts: raw.parts.length,
+      triangles: 0,
+      volume,
+      ...(docKey ? { docKey } : {}),
+    }
+  }
+
+  /**
+   * One row read back from a scene payload (#51). The list lives in memory and
+   * state.json; when a row is missing from both but its file is still on disk,
+   * the file's own `row` is the truth — answering "missing" for a scene the
+   * user is looking at was the visible half of this issue.
+   */
+  async sceneRowFromDisk(id) {
+    try {
+      const raw = JSON.parse(await readFile(join(FreeCadBridge.dataDir, 'scenes', `${id}.json`), 'utf8'))
+      const row = raw?.row
+      if (row && row.id === id) {
+        if (!this.history.some((r) => r.id === id)) {
+          this.history = [...this.history, row]
+            .sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')))
+            .slice(0, 30)
+        }
+        return row
+      }
+    } catch {}
+    return null
+  }
+
+  /**
    * Drop one row from the model list. A probe that was published by mistake is
    * otherwise only removable by editing state.json by hand — which is exactly
    * how a 28-row list happened in the first place.
@@ -1652,6 +1805,13 @@ class FreeCadBridge {
       })
     }
     row.title = name
+    // The row inside the payload file is what recovers a lost list row (#51);
+    // leaving the old title there would resurrect the old name.
+    try {
+      const file = join(FreeCadBridge.dataDir, 'scenes', `${key}.json`)
+      const raw = JSON.parse(await readFile(file, 'utf8'))
+      if (raw?.row) { raw.row = { ...raw.row, title: name }; await writeFile(file, JSON.stringify(raw), 'utf8') }
+    } catch {}
     if (this.latest && this.latest.id === key) this.latest = { ...this.latest, title: name }
     await this.persist()
     return { ok: true, id: key, title: name }
@@ -1679,7 +1839,7 @@ class FreeCadBridge {
         // The file on disk holds metadata + the .dcs companion only, so an
         // appearance edit must not dump the in-memory geometry back into JSON.
         const packed = await this.packScene(row.id, scene)
-        await writeFile(file, JSON.stringify(packed), 'utf8')
+        await this.rewriteSceneFile(row.id, packed)
         // persist() rewrites the latest scene file from the packed copy taken at
         // publish time; without this it would put the pre-edit appearance back.
         if (this.latest && this.latest.id === row.id) this.latest.scene = packed
@@ -3476,7 +3636,10 @@ __out = {
       if (kind === 'get') {
         const key = String(id ?? '').trim()
         if (!key) return { ok: false, code: 'bad-input', error: 'get 需要 id（例如 scene-12）' }
-        const row = bridge.listSceneRows().find((r) => r.id === key)
+        let row = bridge.listSceneRows().find((r) => r.id === key)
+        // Recovery path (#51): a row missing from the in-memory list but present
+        // in its payload file is still a real scene — serve it rather than lie.
+        if (!row) row = await bridge.sceneRowFromDisk(key)
         if (!row) return { ok: false, code: 'missing', error: `没有 ${key} 这条记录` }
         return { ok: true, scene: { ...row, stale: (row.triangles ?? 0) === 0 && (row.volume ?? 0) === 0 } }
       }
@@ -5549,7 +5712,7 @@ required: ['ops'],
       // another session) opens the scene with no joints and no title.
       try {
         const packedScene = await bridge.packScene(out.sceneId, scene)
-        await writeFile(join(FreeCadBridge.dataDir, 'scenes', `${out.sceneId}.json`), JSON.stringify(packedScene), 'utf8')
+        await bridge.rewriteSceneFile(out.sceneId, packedScene)
         if (bridge.latest && bridge.latest.id === out.sceneId) bridge.latest.scene = packedScene
       } catch {}
       await bridge.persist()
@@ -6497,7 +6660,7 @@ required: ['ops'],
     }
     try {
       const packed = await bridge.packScene(sceneId, scene)
-      await writeFile(join(FreeCadBridge.dataDir, 'scenes', `${sceneId}.json`), JSON.stringify(packed), 'utf8')
+      await bridge.rewriteSceneFile(sceneId, packed)
       if (bridge.latest && bridge.latest.id === sceneId) bridge.latest.scene = packed
     } catch { /* the scene is already published; stale JSON meta is not fatal */ }
     return scene

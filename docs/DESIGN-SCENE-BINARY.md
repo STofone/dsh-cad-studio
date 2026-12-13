@@ -9,6 +9,13 @@
 `publishScene()` 把网格写成 `scenes/scene-N.json`：
 `{parts:[{id, verts:[x,y,z,…], tris:[i,j,k,…], volume}], instances:[…]}`。
 
+0.46.2 起，同一个文件里还带一份该场景的列表行 `row`（id/title/at/docKey/计数）。
+它不是几何冗余：行原来只活在 `state.json.history` 里，`persist()` 又只把这个文件写给
+`latest` 一行；发布与面板写盘重叠时行会被后写者静默丢掉，`.dcs` 就成了没有人指向的
+孤儿载荷（issue #51）。行跟着几何一起落盘后，`hydrateHistory()` 能把它扫回来，
+`scene get` 也能在内存/`state.json` 都缺行时回退读它。旧文件（无 `row`）用
+`docKey`、`parts[].volume` 与文件时间重建一只尽力而为的行。
+
 一个中等零件（约 5 万个三角）的 `verts` 有 15 万个数字。JSON 里每个浮点约
 **9–12 字节**（`-12.345678,`），而它表示的只是 4 字节的 f32；
 浏览器还要把这串数字**逐个 parse 回 double 再转 f32**。
