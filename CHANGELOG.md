@@ -1,3 +1,13 @@
+## 0.46.2
+
+修「新发布的场景不落行」（[#51](https://github.com/STofone/dsh-cad-studio/issues/51)）：
+
+- **根因是写盘竞态**：`publishScene()` 与面板触发的 `persist()`（外观、装配关节、文档参数等七处调用点）都会「读 `state.json` → 合内存 → 写回」。两次写重叠时，后写者用的是自己读到的旧列表，于是刚发布的行被静默丢掉；`scenes/<id>.json` 又只由 `persist()` 写给 `latest` 那一行，行一丢，`.dcs` 就成了没有任何行指向的孤儿载荷——这正是 issue 里 `scene-81.json` 有几何却没有列表行的形态。
+- **发布与持久化改为串行**：`publishScene()`、`persist()` 各走一条调用链（按调用顺序排队），id 分配、`packScene`、列表写回不再交错。顺带修掉 `scene-1` 复用：seq 恢复改成可 await 的一次性 promise，原来第二个发布在恢复的 `readdir` 期间读到 `seqRecovered=true` 却还是 `seq=0`，会分配一个属于旧场景的编号。
+- **每个场景发布时立刻写自己的文件**：`scenes/<id>.json` 由发布路径原子写入（临时文件 + rename），并把**列表行本身**一起存进 payload（`row` 字段）。面板改外观 / 关节复位 / 文档补丁等重写场景文件时也会保留这只 `row`，改名会同步更新它。
+- **丢行可恢复**：`hydrateHistory()` 启动时扫 `scenes/*.json`，带 `row` 的直接补回列表；0.46.x 写下的旧 payload 没有 `row`，则用 `docKey` / `parts[].volume` / 文件时间为它重建一只行。`scene get` 在内存与 `state.json` 都没有行时回退读 payload，不再把用户正看着的场景答成 `missing`。
+- 回归：565 → 576 断言全过（新增 11 条：payload 带行、丢行后 `scene get` 恢复、并发发布 id 不撞、发布与改名重叠两边都保住、改名把行写回 payload）。现场数据副本验证：`/root/.dsh/cad-studio` 里孤儿 `scene-81.json` 能被恢复成「魔袋托架_150x60_加高50」并出现在列表里（只读副本上验证，未改现场）。
+
 ## 0.46.1
 
 修 0.46.0 的两处回归（[#48](https://github.com/STofone/dsh-cad-studio/issues/48)、[#49](https://github.com/STofone/dsh-cad-studio/issues/49)）：

@@ -2996,6 +2996,67 @@ scene = s`
     JSON.stringify(bb))
 }
 
+// ---- 9b. #51: a published payload carries its row; a row lost from
+// state.json is recovered from that payload instead of reading as "missing".
+{
+  const made = await call('cad_studio_doc', { action: 'create', name: 's51_板', spec: { kind: 'features', features: [{ kind: 'box', size: [20, 20, 5] }] } })
+  const id = made.sceneId
+  const payloadPath = join(DATA_DIR, 'scenes', `${id}.json`)
+  const raw = JSON.parse(readFileSync(payloadPath, 'utf8'))
+  ok('9b a published payload carries its list row', raw?.row?.id === id && raw.row.title === 's51_板', JSON.stringify(raw?.row ?? null).slice(0, 140))
+  // Simulate the merge race: the row is gone from state.json but the payload
+  // and its .dcs companion remain (the orphaned scene-81.json this issue saw).
+  const statePath = join(DATA_DIR, 'state.json')
+  const diskState = JSON.parse(readFileSync(statePath, 'utf8'))
+  diskState.history = (diskState.history || []).filter((h) => h.id !== id)
+  if (diskState.latest && diskState.latest.id === id) diskState.latest = diskState.history[0] ?? null
+  writeFileSync(statePath, JSON.stringify(diskState))
+  // A fresh process only knows what is on disk.
+  const tools3 = new Map()
+  const ctx3 = { logger: ctx.logger, effect: (fn) => fn(), get: () => undefined, tools: { register: (d) => { tools3.set(d.name, d); return () => {} } }, webServer: { register: () => () => {} } }
+  apply(ctx3, { dataDir: DATA_DIR })
+  const got = await tools3.get('cad_studio_scene').execute({ action: 'get', id })
+  ok('9b scene get recovers a row lost from state.json', got.ok === true && got.scene?.id === id, JSON.stringify(got).slice(0, 180))
+  ok('9b the recovered scene still has its payload', existsSync(join(DATA_DIR, 'scenes', `${id}.dcs`)), id)
+  const listed = await tools3.get('cad_studio_scene').execute({ action: 'list' })
+  ok('9b the recovered row shows up in the list', (listed.items || []).some((r) => r.id === id), `rows=${listed.scenes}`)
+  await call('cad_studio_doc', { action: 'delete', name: 's51_板' }).catch(() => {})
+}
+
+// ---- 9d. #51: a publish overlapping a panel edit must keep both writes
+{
+  const pre = await call('cad_studio_doc', { action: 'create', name: 's51_先有', spec: { kind: 'features', features: [{ kind: 'box', size: [9, 9, 5] }] } })
+  const [pub, ren] = await Promise.all([
+    call('cad_studio_doc', { action: 'create', name: 's51_重叠', spec: { kind: 'features', features: [{ kind: 'box', size: [13, 13, 5] }] } }),
+    call('cad_studio_scene', { action: 'rename', id: pre.sceneId, title: 's51_先有_改名' }),
+  ])
+  ok('9d overlapping publish and rename both succeed', pub.ok === true && ren.ok === true, JSON.stringify({ pub: pub.ok, ren: ren.ok, err: pub.error || ren.error }))
+  const list = await call('cad_studio_scene', { action: 'list' })
+  const items = list.items || []
+  ok('9d the published row is still listed after the panel edit', items.some((r) => r.id === pub.sceneId), `rows=${list.scenes}`)
+  ok('9d the renamed row keeps its new title', items.some((r) => r.id === pre.sceneId && r.title === 's51_先有_改名'), JSON.stringify(items.find((r) => r.id === pre.sceneId)))
+  const payload = JSON.parse(readFileSync(join(DATA_DIR, 'scenes', `${pre.sceneId}.json`), 'utf8'))
+  ok('9d the payload row follows the rename', payload?.row?.title === 's51_先有_改名', JSON.stringify(payload?.row ?? null).slice(0, 120))
+  for (const name of ['s51_先有', 's51_重叠']) await call('cad_studio_doc', { action: 'delete', name }).catch(() => {})
+}
+
+// ---- 9c. #51: publishes that overlap must not reuse an id or drop a row
+{
+  const made = await Promise.all([
+    call('cad_studio_doc', { action: 'create', name: 's51_并发a', spec: { kind: 'features', features: [{ kind: 'box', size: [11, 11, 5] }] } }),
+    call('cad_studio_doc', { action: 'create', name: 's51_并发b', spec: { kind: 'features', features: [{ kind: 'box', size: [12, 12, 5] }] } }),
+  ])
+  const ids = made.map((m) => m.sceneId)
+  const list = await call('cad_studio_scene', { action: 'list' })
+  const rows = (list.items || []).filter((r) => ids.includes(r.id))
+  ok('9c overlapping publishes get distinct ids', new Set(ids).size === 2 && ids.every((id) => /^scene-\d+$/.test(id)), ids.join(','))
+  ok('9c both rows land in the list', rows.length === 2, `rows=${rows.length} ids=${ids.join(',')}`)
+  ok('9c both payloads carry their own row', ids.every((id) => {
+    try { return JSON.parse(readFileSync(join(DATA_DIR, 'scenes', `${id}.json`), 'utf8')).row?.id === id } catch { return false }
+  }), ids.join(','))
+  for (const name of ['s51_并发a', 's51_并发b']) await call('cad_studio_doc', { action: 'delete', name }).catch(() => {})
+}
+
 for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [dispose warn]', e.message) } }
 // The persisted pointer must carry the same fields as a history row. It used
 // to be a trimmed {id,title,at}, so `latest.docKey` was undefined and the panel
