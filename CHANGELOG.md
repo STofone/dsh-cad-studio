@@ -1,3 +1,15 @@
+## 0.46.3
+
+拢一遍 [#53](https://github.com/STofone/dsh-cad-studio/issues/53) 与 [#54](https://github.com/STofone/dsh-cad-studio/issues/54) 的五条，都是「看着成功、其实没做到」的类型：
+
+- **`export {alsoStl:true}` 对所有输入路径生效**（#53）：`model=` / 文档导出走的是另一条分支，之前根本读不到 `alsoStl`，返回里没有 `stl`。现在 script / features / 装配三条路径都会在 STEP 旁边写 STL，返回 `stl:{path,bytes,facets}`；sidecar 失败不拖垮 STEP，原因进 `warnings`。
+- **`mesh` 的 `stdout` 默认干净**（#54.1）：常驻内核下 FreeCAD 的 `saving......` 进度行混在输出里，agent 每次都要读噪音。默认过滤，`quiet:false` 保留原文；失败时仍给尾部日志。
+- **`fillet` / `chamfer` 支持 `edges` 选择器**（#54.2）：`[[x,y,z],…]` 按最近边选（差 >1.0 直接报错，不再静默倒全部边），或 `vertical/x/y/horizontal/all` 选一组；旧的 dict 选择器不变。
+- **特征列表带体积贡献**（#54.3）：`edit {action:"list"}` 每行给 `volumeAfter` / `volumeDelta`，切孔显示负值；`add` 也回 `volumeDelta`。增量重算命中缓存前缀时从 `f_<hash>.brep` 读回体积，不再 `null`。
+- **`doc update` 报 `defs` 与重复 def 告警**（#54.4）：两个同名 `def` 会互相覆盖，过去表现为「改了但没生效」；现在返回 `defs`，重复时 `warnings` 点名。`patch` 冲突提示也引导改局部用 `patch`。
+- **装配拒绝半成品**（#54.5）：重建实例数少于请求时 `warn` + `record.incomplete`，之后导出直接 `code:"assembly_incomplete"`；导出时有零件文件读不到也拒绝，不再少放实例写文件。
+- 回归：576 → 595 断言全过（新增 19 条：alsoStl、mesh 静音、fillet 点选/族选/非法点、chamfer、volumeAfter/Delta、重复 def、装配缺件导出拒绝）。
+
 ## 0.46.2
 
 修「新发布的场景不落行」（[#51](https://github.com/STofone/dsh-cad-studio/issues/51)）：

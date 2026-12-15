@@ -3062,8 +3062,56 @@ def _center_of(_it):
 def _sel(_shape, _kind, _spec):
     if not _spec:
         return []
+    # A list of points is the shorthand for "these edges": each [x,y,z] picks
+    # the edge passing nearest to it (issue #54.2). A plain string picks a
+    # family — "vertical"/"z", "x", "y", "horizontal" or "all". Both avoid
+    # making callers build a selector object just to round two corners.
+    if _kind == "edge" and isinstance(_spec, (list, tuple)):
+        _pts = list(_spec)
+        if not _pts:
+            return []
+        _hits = []
+        for _p in _pts:
+            try:
+                _pv = _v3(_p)
+            except Exception:
+                raise RuntimeError("edges 的点必须是 [x,y,z]：%s" % str(_p))
+            _best, _bestd = None, None
+            for _e in _shape.Edges:
+                try:
+                    _d = Part.Vertex(_pv).distToShape(_e)[0]
+                except Exception:
+                    continue
+                if _bestd is None or _d < _bestd:
+                    _best, _bestd = _e, _d
+            if _best is None or _bestd is None or _bestd > 1.0:
+                raise RuntimeError("edges 里这个点 %s 没找到边（最近 %s > 1.0）" % (str(_p), "%.2f" % _bestd if _bestd is not None else "无"))
+            _hits.append(_best)
+        return _hits
+    if _kind == "edge" and isinstance(_spec, str):
+        _w = _spec.strip().lower()
+        if _w in ("all", "*"):
+            return list(_shape.Edges)
+        _dirs = {"vertical": (0.0, 0.0, 1.0), "z": (0.0, 0.0, 1.0),
+                 "x": (1.0, 0.0, 0.0), "y": (0.0, 1.0, 0.0)}
+        if _w not in _dirs and _w != "horizontal":
+            raise RuntimeError("edges 规则只支持 vertical/z/x/y/horizontal/all：%s" % _spec)
+        _out = []
+        for _e in _shape.Edges:
+            try:
+                _u = _unit(_e.tangentAt(_e.FirstParameter))
+            except Exception:
+                continue
+            if _w == "horizontal":
+                if abs(_u.z) < 0.999:
+                    _out.append(_e)
+            elif abs(_dot(_u, Vector(*_dirs[_w]))) > 0.999:
+                _out.append(_e)
+        if not _out:
+            raise RuntimeError("edges 规则 %s 没有选中任何边（当前形状有 %d 条边）" % (_spec, len(_shape.Edges)))
+        return _out
     if not isinstance(_spec, dict):
-        raise RuntimeError("选择器必须是对象：%s" % str(_spec))
+        raise RuntimeError("选择器必须是对象、点数组或规则字符串：%s" % str(_spec))
     _ax = _axis_of(_spec)
     _mode = _spec.get("mode", "parallel")
     _sign = _spec.get("dir", "+")
@@ -3121,6 +3169,9 @@ _shape = None
 _errors = []
 _executed = 0
 _start = 0
+# volume after each executed feature, keyed by id — the panel/caller reads a
+# feature's contribution off this instead of toggling it and measuring (#54.3)
+_vol_by_id = {}
 # Incremental recompute: resume from the deepest cached prefix instead of
 # replaying the whole chain. The cache is content-addressed by the op chain,
 # so an entry is only used when every upstream feature is byte-identical.
@@ -3132,6 +3183,17 @@ if _RESUME and os.path.exists(_RESUME["brep"]):
             _shape = _cached
             _start = int(_RESUME["index"])
             _executed = _start
+            # The panel reads each feature's own volume, so the resumed prefix
+            # must report its volumes too: read them back from the cached breps
+            # instead of showing null for every already-computed feature (#54.3).
+            for _k0 in range(_start):
+                try:
+                    _s0 = Part.Shape()
+                    _s0.read(os.path.join(_CACHE["dir"], "f_%s.brep" % _CACHE["hashes"][_k0]))
+                    if not _s0.isNull():
+                        _vol_by_id[_OPS[_k0].get("_id")] = round(float(_s0.Volume), 3)
+                except Exception:
+                    pass
     except Exception as _e:
         _shape = None
         _start = 0
@@ -3199,6 +3261,7 @@ for _idx, _op in enumerate(_OPS):
                     _shell = _shell.cut(_pr)
                 _shape = _shell
                 _executed = _idx + 1
+                _vol_by_id[_op.get("_id")] = round(float(_shape.Volume), 3)
                 continue
             _inner = _shape.makeOffsetShape(-_t, 1e-6)
             _shell = _shape.cut(_inner)
@@ -3257,6 +3320,7 @@ for _idx, _op in enumerate(_OPS):
         })
         break
     _executed = _idx + 1
+    _vol_by_id[_op.get("_id")] = round(float(_shape.Volume), 3)
     if _CACHE and _idx < len(_CACHE.get("hashes") or []):
         try:
             _p = os.path.join(_CACHE["dir"], "f_%s.brep" % _CACHE["hashes"][_idx])
@@ -3276,6 +3340,7 @@ __out = {
     "features": len(_OPS),
     "cached": _start,
     "computed": max(0, _executed - _start),
+    "nodeVolumes": _vol_by_id,
     "volume": round(_shape.Volume, 3),
     "area": round(_shape.Area, 3),
     "faces": len(_shape.Faces),
@@ -3917,6 +3982,10 @@ for _it in _ITEMS:
                    "max": [round(_b.XMax, 3), round(_b.YMax, 3), round(_b.ZMax, 3)]})
     if _it.get("part") not in _PART_ORDER:
         _PART_ORDER.append(_it.get("part"))
+if _SKIPPED:
+    # Placing what is left would export a half assembly, and the caller would
+    # only find out downstream (#54.5). Name the unreadable files instead.
+    raise RuntimeError("装配有 %d 个零件文件读不到，拒绝导出半成品：%s" % (len(_SKIPPED), ", ".join(_SKIPPED[:5])))
 if not _shapes:
     __out = {"ok": False, "error": "这个装配的零件文件都读不到：" + ", ".join(_SKIPPED)}
 else:
@@ -3947,6 +4016,13 @@ else:
         return { error: String(error?.message ?? error), code: 'assembly_not_found' }
       }
       if (!record) return { error: `没有这个装配：${want}`, code: 'assembly_not_found' }
+      if (record.incomplete) {
+        const d = record.incompleteDetail ?? {}
+        return {
+          error: `装配 ${record.id} 上次重建不完整（${d.wanted ?? '?'} → ${d.placed ?? '?'} 个实例），不能导出半成品；先用 cad_studio_assembly {assembly:"${record.id}"} 重建补齐`,
+          code: 'assembly_incomplete',
+        }
+      }
       return assemblyShapes(record)
     }
     if (typeof model === 'string' && model) {
@@ -4090,7 +4166,7 @@ else:
         code: { type: 'string', description: 'FreeCAD Python that produces the geometry; bind `scene` or `export_shapes`.' },
         model: { type: 'string', description: 'Export a saved model document by name (feature or script model) instead of a file or a script.' },
         minVolume: { type: 'number', description: 'Drop solids smaller than this (mm³). Use it to keep round wires and dust out of a print file; the return says how many were filtered.' },
-        alsoStl: { type: 'boolean', description: 'Also write an STL next to the target (a light file for viewers that do not read STEP).' },
+        alsoStl: { type: 'boolean', description: 'Also write an STL next to the target (a light file for viewers that do not read STEP). Works for every input path, including model=; the return carries stl.{path,bytes,facets}, or warnings when the sidecar could not be written.' },
         check: { type: 'array', items: { type: 'string' }, description: 'Paths to read back after writing (e.g. the file you just exported): each gets {exists, bytes, solids, faces, shells, volume, valid}. A file that opens but is invalid is the failure this catches.' },
         unify: { type: 'boolean', description: 'Merge coplanar seams left by fuse/cut before writing (default true). A boolean chain can leave 174 faces where 64 is right; volume is identical either way, so only faces/bytes show it. Pass false to keep the raw topology.' },
       },
@@ -4112,7 +4188,7 @@ required: ['target'],
         const dir = dirs.find((d) => existsSync(join(d, `${model}.json`))) || dirs[0]
         const doc = await readModel(model, dir)
         bridge.noteModelsDir(dir)
-        const exported = await exportModelStep(doc, target, { unify })
+        const exported = await exportModelStep(doc, target, { unify, alsoStl })
         return { ...exported, source: `model:${model}` }
       }
       const srcInfo = await srcFrom({ source, code, model, assembly })
@@ -5078,6 +5154,29 @@ __out = _out
     },
   })
 
+  /**
+   * FreeCAD's mesh writer prints a whole "saving...... (0 %)\\r(1 %)" bar on
+   * stdout; one mesh call then costs ~1 KB of log and drowns the answer (#54.1).
+   * Quiet mode keeps one meaningful line; a failure keeps the tail after
+   * "saving" so the real error still reaches the caller.
+   */
+  const tidyStdout = (text) => String(text ?? '')
+    .replace(/\r/g, '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line
+      && !/^saving[.\s]*$/i.test(line)
+      && !/^saving\.*\s*\(?\s*\d+(\.\d+)?\s*%\)?$/i.test(line)
+      && !/^\(\s*\d+(\.\d+)?\s*%\)$/.test(line))
+  const quietRunResult = (res, quiet) => {
+    if (!res || typeof res !== 'object' || typeof res.stdout !== 'string' || !res.stdout) return res
+    const raw = res.stdout
+    if (res.ok === false) return { ...res, stdout: raw.replace(/\r/g, '\n').trim().slice(-200) }
+    if (!quiet) return res
+    const lines = tidyStdout(raw)
+    return { ...res, stdout: lines.length ? lines[lines.length - 1].slice(0, 200) : '' }
+  }
+
   tool({
     name: 'cad_studio_mesh',
     description: 'Turn a solid into a printable mesh and clean it up: dedupe coincident points/facets, fix deformations, harmonize normals, optionally fill small holes or decimate to a facet budget, then write an STL. Reports facets/points before and after so you can see what the repair actually changed.',
@@ -5093,6 +5192,7 @@ __out = _out
         targetSize: { type: 'integer', description: 'Decimate down to at most this many facets (optional).' },
         fillHoles: { type: 'integer', minimum: 0, description: 'Merge holes bounded by at most this many edges (integer, 0 = skip). Not a length: fillupHoles takes an edge count.' },
         repair: { type: 'boolean', description: 'Dedupe points/facets, fix deformations, harmonize normals (default true).' },
+        quiet: { type: 'boolean', description: 'Suppress FreeCAD\'s "saving...... (N %)" progress bar on stdout (default true); pass false to keep the raw stream. On failure the tail after "saving" is kept so the real error line survives.' },
       },
       additionalProperties: false,
     },
@@ -5100,7 +5200,7 @@ __out = _out
       schema: { type: 'object', properties: { ok: { type: 'boolean' }, facets: { type: 'number' }, points: { type: 'number' }, bytes: { type: 'number' } } },
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
-    execute: async ({ source, code, model, assembly, target, deflection, angular, targetSize, fillHoles, repair }) => {
+    execute: async ({ source, code, model, assembly, target, deflection, angular, targetSize, fillHoles, repair, quiet }) => {
       if (!source && !code && !model && !assembly) return { ok: false, error: 'pass source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
       if (!target) return { ok: false, error: 'target 是必填的：STL 写到哪里' }
       const defl = Number.isFinite(deflection) ? Number(deflection) : 0.2
@@ -5154,7 +5254,7 @@ else:
         "bbox": [round(_bb.XLength, 2), round(_bb.YLength, 2), round(_bb.ZLength, 2)],
     }
 `
-      return bridge.run(py, { title: 'mesh', publish: false, publishHint: false })
+      return quietRunResult(await bridge.run(py, { title: 'mesh', publish: false, publishHint: false }), quiet !== false)
     },
   })
 
@@ -5453,7 +5553,7 @@ else:
       properties: {
         ops: {
           type: 'array',
-          description: `Ordered ops. Examples — box {kind:"box",size:[60,40,20],at?}; cylinder {kind:"cylinder",r,h,at?,axis?}; cone {kind:"cone",r1?,r2,h,at?,axis?}; sphere {kind:"sphere",r,at?}; torus {kind:"torus",r1,r2,at?}; cut/fuse/common {kind:"cut",with:<primitive op>}; fillet {kind:"fillet",r}; chamfer {kind:"chamfer",d}; shell {kind:"shell",t,open?:"none"|"top"|"bottom"}; pattern_linear {kind:"pattern_linear",delta:[dx,dy,dz],count}; pattern_circular {kind:"pattern_circular",axis?,at?,angle?,count}; translate {kind:"translate",v:[x,y,z]}; rotate {kind:"rotate",axis?,at?,deg}; mirror {kind:"mirror",normal?,at?}.`,
+          description: `Ordered ops. Examples — box {kind:"box",size:[60,40,20],at?}; cylinder {kind:"cylinder",r,h,at?,axis?}; cone {kind:"cone",r1?,r2,h,at?,axis?}; sphere {kind:"sphere",r,at?}; torus {kind:"torus",r1,r2,at?}; cut/fuse/common {kind:"cut",with:<primitive op>}; fillet {kind:"fillet",r,edges?:[[x,y,z]…] | "vertical" | "all"}; chamfer {kind:"chamfer",d,edges?:same}; shell {kind:"shell",t,open?:"none"|"top"|"bottom"}; pattern_linear {kind:"pattern_linear",delta:[dx,dy,dz],count}; pattern_circular {kind:"pattern_circular",axis?,at?,angle?,count}; translate {kind:"translate",v:[x,y,z]}; rotate {kind:"rotate",axis?,at?,deg}; mirror {kind:"mirror",normal?,at?}.`,
           items: { type: 'object' },
         },
         title: { type: 'string', description: 'Panel title for the published scene.' },
@@ -5639,6 +5739,15 @@ required: ['ops'],
       const asmId = reuse ? reuse.id : bridge.reserveAssemblyId()
       const out = await bridge.run(py, { title: title ?? (wantsNew ? 'assembly' : (reuse?.title ?? 'assembly')), docKey: `asm:${asmId}` })
       if (!out.ok || !out.sceneId) return out
+      // A rebuild that places fewer instances than it was asked for used to look
+      // like a clean one, and export then wrote a half assembly (#54.5).
+      const wantInstances = Array.isArray(ranPose) ? ranPose.length : 0
+      const placedInstances = Number(out.instances)
+      const incomplete = Number.isFinite(placedInstances) && placedInstances < wantInstances
+      if (incomplete) {
+        out.incomplete = true
+        out.warn = [out.warn, `实例数 ${wantInstances} → ${placedInstances}：重建不完整，导出会被拒绝`].filter(Boolean).join('；')
+      }
       // The base is what joints are anchored to: the un-driven placements. A
       // published solved pose must never become the base, or the next drive
       // applies the joint twice.
@@ -5673,6 +5782,9 @@ required: ['ops'],
           spec: { parts: used.map((p) => ({ name: p.name, path: p.path, ...(p.color ? { color: p.color } : {}) })), instances },
           base: baseFromSpec(instances),
         })
+      record.incomplete = incomplete
+      if (incomplete) record.incompleteDetail = { wanted: wantInstances, placed: placedInstances }
+      else delete record.incompleteDetail
       if (record.droppedJoints || record.droppedMates) {
         out.warn = [out.warn, `原地重建移除了 ${record.droppedJoints} 个关节、${record.droppedMates} 个 mate（它们指向的实例已不存在）`]
           .filter(Boolean).join('；')
@@ -6638,7 +6750,20 @@ required: ['ops'],
       // is the only non-sequential edge we support today.
       anchored: anchoredOn(list[i]?.params),
     }))
-    return { tip: doc.tip ?? null, nodes: withDeps }
+    // "Which feature ate how much" is the question the feature list kept
+    // failing: toggling each node and measuring cost one round trip per node
+    // (issue #54.3). The kernel reports the running volume per feature; expose
+    // it as volumeAfter plus the delta against the previous executed node.
+    const vols = out?.nodeVolumes && typeof out.nodeVolumes === 'object' ? out.nodeVolumes : null
+    let prevVolume = null
+    const withVolumes = withDeps.map((n) => {
+      let volumeAfter = null
+      if (vols && n.status === 'ok' && Number.isFinite(Number(vols[n.id]))) volumeAfter = round6(Number(vols[n.id]))
+      const volumeDelta = volumeAfter !== null && prevVolume !== null ? round6(volumeAfter - prevVolume) : null
+      if (volumeAfter !== null) prevVolume = volumeAfter
+      return { ...n, volumeAfter, volumeDelta }
+    })
+    return { tip: doc.tip ?? null, nodes: withVolumes }
   }
 
   /**
@@ -6690,7 +6815,7 @@ required: ['ops'],
         // Nothing changed and the scene is still live: no kernel run at all — but
         // the document's editable surface may still have changed (a param renamed,
         // a description added), so refresh what the panel reads before returning.
-        const sameGraph = graphView(doc, { errors: [], executed: hashes.length })
+        const sameGraph = graphView(doc, { errors: [], executed: hashes.length, nodeVolumes: doc.stats?.nodeVolumes })
         await writeSceneSurface(doc, doc.stats.sceneId, sameGraph)
         try { await bridge.persist() } catch {}
         return {
@@ -6769,6 +6894,7 @@ except Exception:
       at: doc.updatedAt,
       hash: hashes[hashes.length - 1] ?? '',
       cached: out.cached ?? 0,
+      nodeVolumes: out.nodeVolumes && typeof out.nodeVolumes === 'object' ? out.nodeVolumes : {},
     }
     if (note) doc.note = note
     // The scene was published before the kernel reported which nodes failed, so
@@ -6811,7 +6937,7 @@ except Exception:
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'show', 'create', 'update', 'patch', 'revert', 'delete', 'rename', 'duplicate', 'move'], description: 'list / show / create / update / patch / revert / delete / rename / duplicate / move. patch edits a script by find/replace (the anchor must match exactly once); revert with rev:N restores the state recorded before revision N.' },
+        action: { type: 'string', enum: ['list', 'show', 'create', 'update', 'patch', 'revert', 'delete', 'rename', 'duplicate', 'move'], description: 'list / show / create / update / patch / revert / delete / rename / duplicate / move. To change ONE constant or line, use patch (find/replace, the anchor must match exactly once) instead of re-sending the whole script with update; revert with rev:N restores the state recorded before revision N. update reports `defs` and warns about duplicate def names.' },
         folder: { type: 'string', description: 'Folder path for create / move ("鱼缸/背滤" or "" for the root). Folders are metadata: the model file never changes location, so moving never breaks history or exports.' },
         name: { type: 'string', description: 'Model name (中英文/数字/下划线/连字符).' },
         script: { type: 'string', description: 'FreeCAD Python source; reads params from `P`, binds the result to `scene`. Required for create unless kind is "features" or `from` is given.' },
@@ -6984,7 +7110,15 @@ except Exception:
       throw new Error(`${doc.name} 是脚本模型，没有特征列表（用 cad_studio_doc update 改 params，或新建 kind="features" 的模型）`)
     }
     if (action === 'list') {
-      return { ok: true, model: doc.name, kind: doc.kind, features: publicFeatures(doc), sketches: doc.sketches ?? {}, graph: graphView(doc, { errors: [], executed: null }), stats: doc.stats ?? null }
+      // The last rebuild stored the running volume per feature; list is a read,
+      // so it reports that instead of re-running the kernel (#54.3).
+      const graph = graphView(doc, { errors: [], executed: null, nodeVolumes: doc.stats?.nodeVolumes })
+      const byId = new Map(graph.nodes.map((n) => [String(n.id), n]))
+      const features = publicFeatures(doc).map((f) => {
+        const node = byId.get(String(f.id))
+        return { ...f, status: node?.status ?? 'unknown', volumeAfter: node?.volumeAfter ?? null, volumeDelta: node?.volumeDelta ?? null }
+      })
+      return { ok: true, model: doc.name, kind: doc.kind, features, sketches: doc.sketches ?? {}, graph, stats: doc.stats ?? null }
     }
     // Every other action writes — including undo/redo, which can undo a human's
     // edit as easily as the agent's own. Same read-before-write rule as above.
@@ -7097,7 +7231,18 @@ except Exception:
     if (!doc.features.length) throw new Error('特征列表不能为空：至少留一个图元')
 
     const label = `${action} ${wanted || feature.kind || ''}`.trim()
+    // What the edit did to the volume: captured before the rebuild overwrites
+    // doc.stats, so "add/update" answers "this change added/removed X mm³" (#54.3).
+    const volumeBefore = doc.stats?.volume ?? null
     const result = await rebuild(doc, dir, { note: label })
+    if (result && typeof result === 'object') {
+      result.volumeBefore = volumeBefore
+      // volumeBefore is null when the document has never been built; Number(null)
+      // is 0, so an unguarded isFinite() would report the whole volume as "added".
+      if (volumeBefore != null && Number.isFinite(Number(result.volume)) && Number.isFinite(Number(volumeBefore))) {
+        result.volumeDelta = round6(Number(result.volume) - Number(volumeBefore))
+      }
+    }
     if (result.ok === false) {
       // Keep the edit. A document that describes an unbuildable shape is more
       // useful than a silent rollback: the panel shows which node failed, and
@@ -7156,6 +7301,10 @@ except Exception:
       revalidated: result.revalidated === true,
     }, dir)
     if (guard && guard.rows.length) out.overwrote = guard.rows
+    // The panel reads "this change added/removed X mm³" off the same response,
+    // not by fetching the model again afterwards (#54.3).
+    out.volumeBefore = volumeBefore
+    if (result && typeof result === 'object' && result.volumeDelta !== undefined) out.volumeDelta = result.volumeDelta
     return out
   }
 
@@ -7248,7 +7397,7 @@ except Exception:
 
   tool({
     name: 'cad_studio_edit',
-    description: `Edit a feature-list model one feature at a time (the "边画边改" path): change one feature's parameters and the whole list is re-derived in ~0.2–0.6 s. Actions: list / add / update / remove / move / toggle (alias suppress) / tip / undo / redo / sketch (edit one document sketch and rebuild). Feature kinds: ${FEATURE_KINDS.join(', ')}. A feature is {kind, label?, params} — params hold that kind's fields (box: size:[dx,dy,dz], at?; cylinder: r,h,at?,axis?; cut/fuse/common: with:<primitive>; fillet: r; chamfer: d; shell: t,open?; pattern_linear: delta,count; rotate: axis?,at?,deg; mirror: normal?,at?). Flat form ({kind:'box', size:[…]}) is accepted too.`,
+    description: `Edit a feature-list model one feature at a time (the "边画边改" path): change one feature's parameters and the whole list is re-derived in ~0.2–0.6 s. Actions: list / add / update / remove / move / toggle (alias suppress) / tip / undo / redo / sketch (edit one document sketch and rebuild). Feature kinds: ${FEATURE_KINDS.join(', ')}. A feature is {kind, label?, params} — params hold that kind's fields (box: size:[dx,dy,dz], at?; cylinder: r,h,at?,axis?; cut/fuse/common: with:<primitive>; fillet: r, edges? ([[x,y,z]…] picks the edge nearest each point, or "vertical"/"z"/"x"/"y"/"horizontal"/"all"); chamfer: d, edges? (same); shell: t,open?; pattern_linear: delta,count; rotate: axis?,at?,deg; mirror: normal?,at?). Flat form ({kind:'box', size:[…]}) is accepted too.`,
     parameters: {
       type: 'object',
       properties: {
@@ -7317,13 +7466,37 @@ for _n in ("scene", "_shape", "shape", "result"):
       ? featuresScript(featureOps(doc), target, { sketches: doc.sketches })
       : `${PRELUDE}\nP = ${JSON.stringify(doc.params ?? {})}\n${scriptBody(doc.script)}\n`
     const unify = opts.unify !== false
+    // `alsoStl` has to be handled here too: the source/code/assembly paths go
+    // through writeShapeFile, which writes the STL, but a `model=` export never
+    // touched it and reported ok:true with no STL at all (issue #53).
+    const alsoStl = Boolean(opts.alsoStl)
+    const targetJson = JSON.stringify(target)
+    const stlTail = alsoStl ? `
+import os as _os
+_stl = _os.path.splitext(${targetJson})[0] + ".stl"
+try:
+    _verts, _facets = scene.tessellate(0.2)
+    _lines = ["solid cad_studio"]
+    for _f in _facets:
+        _a, _b, _c = (_verts[_i] for _i in _f)
+        _lines.append("facet normal 0 0 0\\n outer loop")
+        for _p in (_a, _b, _c):
+            _lines.append("  vertex %r %r %r" % (_p.x, _p.y, _p.z))
+        _lines.append(" endloop\\nendfacet")
+    _lines.append("endsolid cad_studio")
+    _write_text(_stl, "\\n".join(_lines) + "\\n")
+    __out["stl"] = {"path": _stl, "bytes": _os.path.getsize(_stl), "facets": len(_facets)}
+except Exception as _e:
+    __out["stl"] = None
+    __out["stlError"] = str(_e)
+` : ''
     const code = doc.kind === 'features'
-      ? head
+      ? `${head}${stlTail}`
       : `${head}import os as _os
-_os.makedirs(_os.path.dirname(${JSON.stringify(target)}) or ".", exist_ok=True)
-${unify ? 'try:\n    if hasattr(scene, "removeSplitter"):\n        _u = scene.removeSplitter()\n        if _u is not None and len(_u.Solids):\n            scene = _u\nexcept Exception:\n    pass\n' : ''}Part.makeCompound([scene]).exportStep(${JSON.stringify(target)})
-__out = {"ok": True, "exported": ${JSON.stringify(target)}, "volume": round(scene.Volume, 3),
-         "bytes": _os.path.getsize(${JSON.stringify(target)})}`
+_os.makedirs(_os.path.dirname(${targetJson}) or ".", exist_ok=True)
+${unify ? 'try:\n    if hasattr(scene, "removeSplitter"):\n        _u = scene.removeSplitter()\n        if _u is not None and len(_u.Solids):\n            scene = _u\nexcept Exception:\n    pass\n' : ''}Part.makeCompound([scene]).exportStep(${targetJson})
+__out = {"ok": True, "exported": ${targetJson}, "volume": round(scene.Volume, 3),
+         "bytes": _os.path.getsize(${targetJson})}${stlTail}`
     // publish:false — an export is a product, not a new row in the model list.
     const out = await bridge.run(code, { title: `${doc.name} → STEP`, publish: false })
     if (out.ok === false) return { ...out, model: doc.name, path: target }
@@ -7337,10 +7510,17 @@ __out = {"ok": True, "exported": ${JSON.stringify(target)}, "volume": round(scen
       const probe = await bridge.run(`${PRELUDE}\n_s = Part.Shape()\n_s.read(${JSON.stringify(target)})\n__out = {"ok": True, "solids": len(_s.Solids), "faces": len(_s.Faces), "shells": len(_s.Shells), "volume": round(_s.Volume, 3)}\n`, { title: 'read back', publish: false })
       if (probe.ok && Number.isFinite(probe.faces)) geom = probe
     } catch { /* the export itself succeeded; the readback is extra evidence */ }
+    const stl = out.stl && out.stl.path
+      ? { path: String(out.stl.path), bytes: Number(out.stl.bytes ?? 0) || 0, facets: Number(out.stl.facets ?? 0) || 0 }
+      : null
     return {
       ok: true, model: doc.name, path: target, bytes, valid: bytes > 200,
       volume: geom?.volume ?? out.volume ?? null,
       ...(geom ? { solids: geom.solids, faces: geom.faces, shells: geom.shells, fingerprint: { solids: geom.solids, faces: geom.faces, shells: geom.shells, volume: geom.volume } } : {}),
+      ...(stl ? { stl } : {}),
+      // A failed STL must not hide behind ok:true: the STEP is fine, the
+      // sidecar is not, and the caller has to hear about it (#53).
+      ...(out.stlError ? { warnings: [`stl not written: ${out.stlError}`] } : {}),
     }
   }
 
@@ -7386,7 +7566,7 @@ __out = {"ok": True, "exported": ${JSON.stringify(target)}, "volume": round(scen
               ok: false,
               code: 'conflict',
               error: `find 在脚本里命中 ${hits} 次（必须恰好 1 次）：${JSON.stringify(find.length > 80 ? `${find.slice(0, 80)}…` : find)}`,
-              hint: hits === 0 ? '把 find 换成脚本里真实存在的片段（doc show 能看当前脚本）' : '把 find 写长一点，让它只命中一处',
+              hint: hits === 0 ? '把 find 换成脚本里真实存在的片段（doc show 能看当前脚本）' : '把 find 写长一点，让它只命中一处；或改用整段替换（action:"update" + script）',
             }
           }
           next = next.split(find).join(replace)
@@ -7586,6 +7766,21 @@ __out = {"ok": True, "exported": ${JSON.stringify(target)}, "volume": round(scen
         await writeModel(doc, dir)
         const out = await withChanges(doc, by, { ...result, kind: doc.kind, ...(doc.kind === 'features' ? { features: publicFeatures(doc) } : {}) }, dir)
         if (guard && guard.rows.length) out.overwrote = guard.rows
+        // A whole-script update is the normal edit path, and two defs with the
+        // same name silently overwrite each other — "I changed it and nothing
+        // happened" cost a debugging round (#54.4). Name the defs and say when
+        // one shadows another; the write still goes through, the warning does not.
+        if (doc.script) {
+          const defs = [...String(doc.script).matchAll(/^[ \t]*def[ \t]+([A-Za-z_]\w*)[ \t]*\(/gm)].map((m) => m[1])
+          const dupes = [...new Set(defs.filter((d, i) => defs.indexOf(d) !== i))]
+          out.defs = defs
+          if (dupes.length) {
+            out.warnings = [
+              ...(Array.isArray(out.warnings) ? out.warnings : (out.warnings ? [String(out.warnings)] : [])),
+              `duplicate def: ${dupes.join(', ')} — 后一份生效，前一份是死代码；改局部请用 action:"patch"`,
+            ]
+          }
+        }
         return out
       }
 
