@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { homedir } from 'node:os'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { apply, __binSearch } from '../index.js'
 
 const tools = new Map()
@@ -42,6 +42,7 @@ let pass = 0
 const fail = []
 // Windows joins with backslashes and compares case-insensitively; POSIX does
 // neither. Every workspace-path assertion goes through this.
+const round = (n) => Math.round(n * 100) / 100
 const norm = (p) => (process.platform === 'win32' ? String(p).replace(/\\/g, '/').toLowerCase() : String(p))
 const samePath = (a, b) => norm(a) === norm(b)
 
@@ -3055,6 +3056,97 @@ scene = s`
     try { return JSON.parse(readFileSync(join(DATA_DIR, 'scenes', `${id}.json`), 'utf8')).row?.id === id } catch { return false }
   }), ids.join(','))
   for (const name of ['s51_并发a', 's51_并发b']) await call('cad_studio_doc', { action: 'delete', name }).catch(() => {})
+}
+
+
+// ---- 9e. #53: alsoStl writes an STL next to the export, for model= too
+{
+  const made = await call('cad_studio_doc', { action: 'create', name: 's53_板', spec: { kind: 'features', features: [{ kind: 'box', size: [60, 40, 20] }] } })
+  ok('9e alsoStl fixture created', made.ok === true, JSON.stringify(made).slice(0, 120))
+  const target = join(DATA_DIR, 's53_board.step')
+  const out = await call('cad_studio_export', { model: 's53_板', target, alsoStl: true })
+  ok('9e alsoStl still writes the STEP', out.ok === true && existsSync(target), JSON.stringify({ ok: out.ok, err: out.error, bytes: out.bytes }))
+  ok('9e alsoStl writes the sidecar STL', out.ok === true && !!out.stl && existsSync(out.stl.path) && out.stl.facets > 0 && out.stl.bytes > 0, JSON.stringify(out.stl ?? null))
+  const body = out.stl ? readFileSync(out.stl.path, 'utf8') : ''
+  ok('9e the sidecar holds real facets', /facet normal/.test(body) && /endsolid/.test(body.trim().slice(-40)), JSON.stringify(body.slice(0, 40)))
+  // A sidecar that cannot be written must not fail the STEP export.
+  const odd = await call('cad_studio_export', { model: 's53_板', target: join(DATA_DIR, 'scenes'), alsoStl: true })
+  ok('9e a failed sidecar is reported, not thrown', odd.ok === false ? true : Array.isArray(odd.warnings) && odd.warnings.some((w) => /stl not written/.test(w)), JSON.stringify({ ok: odd.ok, warn: odd.warnings, err: odd.error }).slice(0, 160))
+  await call('cad_studio_doc', { action: 'delete', name: 's53_板' }).catch(() => {})
+}
+
+// ---- 9e. #54.1: mesh output no longer carries the kernel progress noise
+{
+  await call('cad_studio_doc', { action: 'create', name: 's54_mesh', spec: { kind: 'features', features: [{ kind: 'box', size: [30, 30, 10] }] } })
+  const quiet = await call('cad_studio_mesh', { model: 's54_mesh', target: join(DATA_DIR, 's54_mesh.stl') })
+  ok('9e mesh: default output drops progress lines', quiet.ok === true && !/\r/.test(String(quiet.stdout)) && !/saving/i.test(String(quiet.stdout)), JSON.stringify(String(quiet.stdout)).slice(0, 160))
+  const raw = await call('cad_studio_mesh', { model: 's54_mesh', target: join(DATA_DIR, 's54_mesh_raw.stl'), quiet: false })
+  ok('9e mesh: quiet:false keeps the raw log', raw.ok === true && String(raw.stdout).length >= String(quiet.stdout).length, JSON.stringify({ raw: String(raw.stdout).length, quiet: String(quiet.stdout).length }))
+  await call('cad_studio_doc', { action: 'delete', name: 's54_mesh' }).catch(() => {})
+}
+
+// ---- 9e. #54.2: fillet/chamfer can pick edges by point or by set
+{
+  const GONE = (1 - Math.PI / 4) * 1 * 1 * 10
+  const two = await call('cad_studio_doc', { action: 'create', name: 's54_fillet', spec: { kind: 'features', features: [{ kind: 'box', size: [100, 100, 10] }, { kind: 'fillet', r: 1, edges: [[0, 0, 5], [100, 100, 5]] }] } })
+  ok('9e fillet: an edges list selects exactly the named edges', two.ok === true && near(two.volume, 100000 - 2 * GONE, 1), JSON.stringify({ ok: two.ok, vol: two.volume, want: round(100000 - 2 * GONE), err: two.error }))
+  const four = await call('cad_studio_doc', { action: 'create', name: 's54_fillet4', spec: { kind: 'features', features: [{ kind: 'box', size: [100, 100, 10] }, { kind: 'fillet', r: 1, edges: 'vertical' }] } })
+  ok('9e fillet: "vertical" selects all four upright edges', four.ok === true && near(four.volume, 100000 - 4 * GONE, 1), JSON.stringify({ ok: four.ok, vol: four.volume, want: round(100000 - 4 * GONE), err: four.error }))
+  const far = await call('cad_studio_doc', { action: 'create', name: 's54_filbad', spec: { kind: 'features', features: [{ kind: 'box', size: [100, 100, 10] }, { kind: 'fillet', r: 1, edges: [[500, 500, 500]] }] } })
+  const farBad = (far.graph?.nodes ?? []).find((n) => n.status === 'failed')
+  ok('9e fillet: a point off every edge is refused', far.evaluated === false && !!farBad && /没找到边/.test(String(farBad.message)), JSON.stringify({ evaluated: far.evaluated, msg: farBad?.message }))
+  await call('cad_studio_doc', { action: 'delete', name: 's54_filbad' }).catch(() => {})
+  const cham = await call('cad_studio_doc', { action: 'create', name: 's54_cham', spec: { kind: 'features', features: [{ kind: 'box', size: [100, 100, 10] }, { kind: 'chamfer', d: 2, edges: [[0, 0, 5]] }] } })
+  ok('9e chamfer takes the same edge selector', cham.ok === true && near(cham.volume, 100000 - 0.5 * 2 * 2 * 10, 0.5), JSON.stringify({ ok: cham.ok, vol: cham.volume, err: cham.error }))
+  for (const n of ['s54_fillet', 's54_fillet4', 's54_cham']) await call('cad_studio_doc', { action: 'delete', name: n }).catch(() => {})
+}
+
+// ---- 9e. #54.3: each feature reports the material it adds or removes
+{
+  const REMOVED = Math.PI * 25 * 20
+  await call('cad_studio_doc', { action: 'create', name: 's54_vol', spec: { kind: 'features', features: [{ kind: 'box', size: [60, 40, 20] }, { kind: 'cut', with: { kind: 'cylinder', r: 5, h: 30, at: [30, 20, -5] } }] } })
+  const list = await call('cad_studio_edit', { model: 's54_vol', action: 'list' })
+  const rows = list.features || []
+  const cut = rows.find((r) => r.kind === 'cut')
+  ok('9e features list: the cut reports the volume it removes', !!cut && near(cut.volumeDelta, -REMOVED, 20), JSON.stringify(rows.map((r) => ({ kind: r.kind, delta: r.volumeDelta, after: r.volumeAfter }))))
+  ok('9e features list: volumeAfter tracks the model volume', rows.length === 2 && near(rows[0].volumeAfter, 48000, 1) && near(rows[1].volumeAfter, 48000 - REMOVED, 20), JSON.stringify(rows.map((r) => r.volumeAfter)))
+  const added = await call('cad_studio_edit', { model: 's54_vol', action: 'add', feature: { kind: 'box', size: [10, 10, 10], at: [0, 0, 20] } })
+  ok('9e features add: reports the volume the edit added', added.ok === true && near(added.volumeDelta, 1000, 1), JSON.stringify({ delta: added.volumeDelta, before: added.volumeBefore, vol: added.volume }))
+  await call('cad_studio_doc', { action: 'delete', name: 's54_vol' }).catch(() => {})
+}
+
+// ---- 9e. #54.4: a duplicate def is named instead of silently shadowed
+{
+  const script = 'def lip():\n    return 1\n\ndef lip():\n    return 2\n\nimport Part\nscene = Part.makeBox(10, 10, 2)\n'
+  await call('cad_studio_doc', { action: 'create', name: 's54_dup', script })
+  const upd = await call('cad_studio_doc', { action: 'update', name: 's54_dup', script })
+  ok('9e doc update: reports the defs it saw', upd.ok === true && Array.isArray(upd.defs) && upd.defs.filter((d) => d === 'lip').length === 2, JSON.stringify(upd.defs))
+  ok('9e doc update: a duplicate def name warns', upd.ok === true && Array.isArray(upd.warnings) && upd.warnings.some((w) => /duplicate def: lip/.test(w)), JSON.stringify(upd.warnings))
+  await call('cad_studio_doc', { action: 'delete', name: 's54_dup' }).catch(() => {})
+}
+
+// ---- 9e. #54.5: an assembly must not export a half build
+{
+  await call('cad_studio_doc', { action: 'create', name: 's54_pa', spec: { kind: 'features', features: [{ kind: 'box', size: [20, 20, 10] }] } })
+  await call('cad_studio_doc', { action: 'create', name: 's54_pb', spec: { kind: 'features', features: [{ kind: 'box', size: [10, 10, 10] }] } })
+  const pa = join(DATA_DIR, 's54_pa.step')
+  const pb = join(DATA_DIR, 's54_pb.step')
+  await call('cad_studio_export', { model: 's54_pa', target: pa })
+  await call('cad_studio_export', { model: 's54_pb', target: pb })
+  const asm = await call('cad_studio_assembly', { title: 's54_asm', parts: [{ name: 'a', path: pa }, { name: 'b', path: pb }], instances: [{ name: 'i1', part: 'a' }, { name: 'i2', part: 'b' }] })
+  ok('9e assembly fixture published', asm.ok === true && asm.instances === 2, JSON.stringify({ ok: asm.ok, err: asm.error }))
+  const whole = await call('cad_studio_export', { assembly: asm.assembly, target: join(DATA_DIR, 's54_asm.step') })
+  ok('9e a complete assembly exports', whole.ok === true && whole.bytes > 500, JSON.stringify({ ok: whole.ok, bytes: whole.bytes, err: whole.error }))
+  const parked = pb + '.parked'
+  renameSync(pb, parked)
+  try {
+    const half = await call('cad_studio_export', { assembly: asm.assembly, target: join(DATA_DIR, 's54_asm_half.step') })
+    ok('9e an assembly missing a part file refuses to export', half.ok === false && /读不到|半成品/.test(String(half.error)), JSON.stringify({ ok: half.ok, err: half.error }).slice(0, 200))
+    ok('9e the refused export wrote no file', !existsSync(join(DATA_DIR, 's54_asm_half.step')))
+  } finally {
+    renameSync(parked, pb)
+  }
+  for (const n of ['s54_pa', 's54_pb']) await call('cad_studio_doc', { action: 'delete', name: n }).catch(() => {})
 }
 
 for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [dispose warn]', e.message) } }

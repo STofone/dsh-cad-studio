@@ -400,7 +400,12 @@ ok 模型目录: 跟随会话工作区（<cwd>/cad-models）
 
 - **导出只走 `cad_studio_export`**。在 `cad_studio_run` 里直接 `Part.export([compound], path)` 会写出一个 1.6 KB 的 STEP 壳子，读回来是空形状，而脚本本身不报错。要么用 `cad_studio_export`，要么给 `cad_studio_run` 传 `check: ["/path/out.step"]`——它会在跑完后把这个文件读回来，回报 `{bytes, solids, volume, valid}`，壳子会显示 `valid:false`。
 - **探查脚本别发布场景**。`cad_studio_run` 默认会把绑定的 `scene` 发布成面板里的一行；只是量体积/查干涉的脚本传 `publish: false`，否则模型列表会被探针卡片塞满（实测一次会话攒到 28 行）。已经混进去的用 `cad_studio_scene {action:"delete", id:"scene-12"}` 清。
-- `cad_studio_export` 的返回里 `volume` / `solids` 是**真正写出去的那一套**，`sourceVolume` / `sourceSolids` 是输入侧的；`minVolume` 会按实体体积过滤（滤掉圆丝、灰尘），`alsoStl` 顺手写一份 STL。
+- `cad_studio_export` 的返回里 `volume` / `solids` 是**真正写出去的那一套**，`sourceVolume` / `sourceSolids` 是输入侧的；`minVolume` 会按实体体积过滤（滤掉圆丝、灰尘），`alsoStl` 顺手写一份 STL——**所有输入路径都生效（含 `model=`）**，返回 `stl: {path, bytes, facets}`；sidecar 写不出来时 STEP 照常落盘，`warnings` 里说明原因（#53）。
+- `cad_studio_mesh` 的 `stdout` 默认不再带内核进度噪声（`saving......` 那一类），要看原始输出传 `quiet: false`（#54）。
+- `fillet` / `chamfer` 可以点边：`edges: [[x,y,z], …]` 按「最近边」选中（离所有边都远就报错，不静默忽略），或 `edges: "vertical" | "x" | "y" | "horizontal" | "all"` 选一组；不传仍是旧行为（倒全部边）（#54）。
+- `cad_studio_edit {action:"list"}` 的每个特征多两个数：`volumeAfter`（做完这一步的体积）与 `volumeDelta`（相对上一已执行特征的增减，切孔是负数），把「哪一步削掉了多少」直接从列表读出来（#54）。增量重算命中的缓存前缀也会从缓存的 brep 读回体积，不再显示 `null`。
+- `cad_studio_doc` 整段更新会回报 `defs` 与同名 `def` 的告警（后一份生效、前一份是死代码）；要改一段常量优先用 `action:"patch"`，不用整段重贴（#54）。
+- 装配重建/导出不再悄悄少放实例：重建结果比记录少时报 `warn` 且记录 `incomplete`，导出直接 `code:"assembly_incomplete"`；导出时有零件文件读不到也会拒绝而非导出半成品（#54）。
 - **布尔链会留共面裂面，`unify` 默认开**：逐次 `fuse`/`cut` 之后同一平面会留一圈缝，体积不变但面数与文件变大（实测托架 174→64 面、STEP 607 KB→274 KB）。`cad_studio_export` 写文件前对每个实体 `removeSplitter()`，传 `unify:false` 可保留原始拓扑；返回里的 `faces` / `shells` / `fingerprint: {solids, faces, shells, volume}` 就是用来核几何的——**别用 md5**，STEP 头带时间戳，同一件两次导出 md5 也不同。
 - `cad_studio_assembly` 传 `measure: true` 会回每实例的 bbox/体积/实体数与总体积，`interference: true` 会回真正重叠的实例对（先用包围盒筛，再做布尔交）。
 - 装配记录只认**它自己的场景**：场景被删掉之后记录不会被别的场景“借壳复活”（旧版会退回到最新场景的 parts，于是 prune 过的空壳又冒出来）。删场景后要清记录用 `cad_studio_deps {action:'prune'}`，单条用 `action:'delete'`。
