@@ -27,6 +27,10 @@ if (mode === 'seed') {
 } else if (mode === 'undo') {
   const out = await call('cad_studio_undo', { scope: 'doc', model: name })
   console.log(JSON.stringify({ mode, ok: out.ok, undone: out.undone ?? null, error: out.error ?? '' }))
+} else if (mode === 'asm-sheet') {
+  const { tmpdir } = await import('node:os')
+  const out = await call('cad_studio_sheet', { assembly: name, target: join(tmpdir(), `asm-hydrate-${name}.svg`) })
+  console.log(JSON.stringify({ mode, ok: out.ok, code: out.code ?? '', error: out.error ?? '', scale: out.scale ?? null }))
 } else {
   console.log(JSON.stringify({ mode, ok: false, error: 'unknown mode' }))
 }

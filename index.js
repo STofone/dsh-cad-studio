@@ -14,14 +14,14 @@
  *   GET /cad-studio/client.js    the panel bundle (dev-mode serving)
  */
 import { spawn, spawnSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, statfsSync, unwatchFile, watchFile, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, statfsSync, unwatchFile, watchFile, writeFileSync } from 'node:fs'
 import { win32 as winPath, posix as posixPath } from 'node:path'
 import crypto from 'node:crypto'
 import { mkdtemp, mkdir, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { gzipSync } from 'node:zlib'
 import { fileURLToPath } from 'node:url'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 
 export const name = 'dsh-cad-studio'
 
@@ -2319,42 +2319,10 @@ class FreeCadBridge {
     // in a fresh globals dict (state from one job must not leak into the next),
     // and report exceptions on a marker line. The job code itself prints the
     // BEGIN/END payload the one-shot path prints.
-    const py = [
-      // freecadcmd's own runner imports os into __main__, and several preludes
-      // assume it; a fresh job dict has to seed it explicitly.
-      'import sys, json, traceback, os',
-      `_BEGIN = ${JSON.stringify(BEGIN)}`,
-      `_END = ${JSON.stringify(END)}`,
-      'for line in sys.stdin:',
-      '    try:',
-      '        job = json.loads(line)',
-      '    except Exception:',
-      '        continue',
-      '    g = {"__name__": "__cad_job__", "os": os}',
-      '    try:',
-      '        exec(compile(job.get("code", ""), "<cad-job>", "exec"), g)',
-      '    except BaseException:',
-      '        # Same payload shape a raising script prints, so the caller sees one',
-      '        # failure path whether the kernel is cold or resident. The emit is',
-      '        # itself guarded: a non-UTF8 stdout made json.dumps(arr) raise here,',
-      '        # which killed the worker and looked like a kernel crash to callers.',
-      '        try:',
-      '            _payload = _BEGIN + json.dumps({"ok": False, "traceback": traceback.format_exc()}) + _END + "\\n"',
-      '        except BaseException:',
-      '            _payload = _BEGIN + "{\\"ok\\": false, \\"error\\": \\"worker could not encode the traceback\\"}" + _END + "\\n"',
-      '        sys.stdout.write(_payload)',
-      '    try:',
-      '        sys.stdout.flush()',
-      '    except BaseException:',
-      '        pass',
-    ].join('\n')
-    // freecadcmd refuses /dev/stdin ("File format not supported"); give it a
-    // real file in the OS temp dir and keep stdin for the job stream.
-    const wdir = join(tmpdir(), 'cad-studio-worker')
-    mkdirSync(wdir, { recursive: true })
-    const wpath = join(wdir, 'worker.py')
-    writeFileSync(wpath, py, 'utf8')
-    const child = spawn(bin, [wpath], {
+    // The worker runtime lives in py/worker.py; markers travel as argv so the
+    // two files stay in sync with the BEGIN/END constants above.
+    const wpath = join(PLUGIN_DIR, 'py', 'worker.py')
+    const child = spawn(bin, [wpath, BEGIN, END], {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       env: { ...process.env, PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8' },
@@ -2421,9 +2389,13 @@ class FreeCadBridge {
       const entry = { kind: 'exec', resolve: resolvePromise, timer: null }
       entry.timer = setTimeout(() => {
         // A hung kernel is worse than a cold start: kill it, let the caller
-        // fall back, and let the next job boot a clean one.
+        // fall back, and let the next job boot a clean one. Drop our own pending
+        // entry first: killWorker() resolves everyone left with "worker killed",
+        // which would otherwise look like a crash and re-run the hung job once.
+        const i = w.pending.indexOf(entry)
+        if (i >= 0) w.pending.splice(i, 1)
         this.killWorker()
-        resolvePromise({ rc: -1, out: '', err: `job timed out after ${timeoutMs} ms (kernel killed)` })
+        resolvePromise({ rc: -1, out: '', err: `job timed out after ${timeoutMs} ms (kernel killed)`, timedOut: true })
       }, timeoutMs)
       w.pending.push(entry)
       try {
@@ -2500,7 +2472,7 @@ print("${BEGIN}" + __json.dumps(_safe(_payload)) + "${END}", flush=True)\n`
         this.killWorker()
       }
       result = await this._runResident(bin, wrapped, cfg.timeoutMs)
-      if (result.workerMissing || /worker exited|worker killed/.test(String(result.err))) {
+      if (result.workerMissing || (!result.timedOut && /worker exited|worker killed/.test(String(result.err)))) {
         // The resident kernel died (OCC crash, OOM, container restart). Never
         // surface that as a script failure: boot one and run the job once.
         result = await this._runOneShot(bin, wrapped, cfg.timeoutMs)
@@ -2519,6 +2491,7 @@ print("${BEGIN}" + __json.dumps(_safe(_payload)) + "${END}", flush=True)\n`
         const message = freecadException(rawErr)
         const failure = { ok: false, stderr: rawErr.trim(), stdout: result.out.slice(-4000), exitCode: result.rc }
         if (message) failure.error = message
+        else if (/job timed out after/.test(rawErr)) failure.error = `FreeCAD 内核执行超时（${cfg.timeoutMs} ms），已终止内核进程，下一次调用会自动重启`
         const hint = hintForException(message)
         if (hint) failure.hint = hint
         return failure
@@ -2576,98 +2549,9 @@ print("${BEGIN}" + __json.dumps(_safe(_payload)) + "${END}", flush=True)\n`
 }
 
 /** Shared Python prelude for tool scripts: geometry helpers + scene building. */
-const PRELUDE = `
-
-def _write_text(path, text):
-    _d = os.path.dirname(path)
-    if _d and not os.path.isdir(_d):
-        os.makedirs(_d, exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\\n") as _fh:
-        _fh.write(text)
-import json, math
-import Part, Import, FreeCAD
-import Mesh, MeshPart  # only used by cad_studio_mesh, but a missing import here fails the whole job
-Vector = FreeCAD.Vector
-
-_VIEW_DIRS = {"front": (0.0, -1.0, 0.0), "top": (0.0, 0.0, 1.0), "right": (1.0, 0.0, 0.0)}
-# Per view: the linear map from TechDraw raw coordinates to the reading frame,
-# scaled by s. projectToSVG emits an inner scale(1,-1) of its own, so these
-# coefficients already account for it (getting this wrong mirrors the drawing).
-_VIEW_MAT = {"front": (0.0, 1.0, -1.0, 0.0), "top": (1.0, 0.0, 0.0, 1.0), "right": (0.0, -1.0, 1.0, 0.0)}
-_VIEW_MINMAX = {"front": ("XMin", "ZMax"), "top": ("XMin", "YMax"), "right": ("YMin", "ZMax")}
-_VIEW_EXT = {"front": ("XLength", "ZLength"), "top": ("XLength", "YLength"), "right": ("YLength", "ZLength")}
-
-def _view_ext(view, bb):
-    """Upright 2D extent of a view: width along the reading axis, height up."""
-    return (getattr(bb, _VIEW_EXT[view][0]), getattr(bb, _VIEW_EXT[view][1]))
-
-def _view_place(view, bb, px, py, s):
-    """Placement for a TechDraw.projectToSVG fragment.
-
-    The fragment is already in TechDraw's own (u, v) basis, which is NOT the
-    reading basis (front comes out rotated 90 deg and with +Z downward).  Do not
-    rewrite the path data: wrap it in one matrix that rotates it upright, then a
-    scale that flips SVG's y down, then a translate into the cell.  Path arcs
-    survive because nothing here parses path data.
-    """
-    a, b, c, d = _VIEW_MAT[view]
-    minu = getattr(bb, _VIEW_MINMAX[view][0])
-    maxv = getattr(bb, _VIEW_MINMAX[view][1])
-    # SVG's matrix() takes SIX numbers: a b c d e f.  Emitting only four makes
-    # the whole transform invalid and Chromium silently drops it (the drawing
-    # then renders at the origin, clipped) -- verified in the browser.
-    return "translate(%.4f %.4f) matrix(%.6f %.6f %.6f %.6f 0 0)" % (
-        px - minu * s, py + maxv * s, a * s, b * s, c * s, d * s)
-
-def _safe(v):
-    # DSH rejects -0 and NaN in tool output; FreeCAD hands both out freely.
-    if isinstance(v, float):
-        if v != v or v in (float("inf"), float("-inf")):
-            return None
-        return 0.0 if v == 0 else v
-    if isinstance(v, (list, tuple)):
-        return [_safe(x) for x in v]
-    if isinstance(v, dict):
-        return {str(k): _safe(x) for k, x in v.items()}
-    return v
-
-def _bounds(shape):
-    b = shape.optimalBoundingBox()
-    return {"x": [b.XMin, b.XMax], "y": [b.YMin, b.YMax], "z": [b.ZMin, b.ZMax], "diagonal": b.DiagonalLength}
-
-def _mesh(shape, deflection=0.25):
-    # Tessellate face by face: a single shape-wide tessellation shares vertices
-    # between a flat face and the curved face it meets, so the viewer's smoothed
-    # normals bleed across the edge and paint a dark fan over flat surfaces.
-    # Duplicating the seam keeps each face's normals its own while a curved face
-    # (hole wall, fillet) still shares its vertices and stays smooth.
-    verts = []
-    tris = []
-    for face in shape.Faces:
-        try:
-            fv, ff = face.tessellate(deflection)
-        except Exception:
-            continue
-        base = len(verts) // 3
-        for p in fv:
-            verts.extend((p.x, p.y, p.z))
-        for f in ff:
-            tris.extend((base + f[0], base + f[1], base + f[2]))
-    return {"verts": verts, "tris": tris}
-
-def describe(path):
-    shape = Part.Shape()
-    shape.read(path)
-    mesh = _mesh(shape)
-    return {
-        "path": path,
-        "volume": round(shape.Volume, 3),
-        "area": round(shape.Area, 3),
-        "bounds": _bounds(shape),
-        "faces": len(shape.Faces),
-        "triangles": len(mesh["tris"]) // 3,
-    }
-`
+// Shared Python prelude: helpers every generated script can call. Lives in py/common.py
+// so it can be unit-tested with freecadcmd outside a running DSH host.
+const PRELUDE = '\n' + readFileSync(join(PLUGIN_DIR, 'py', 'common.py'), 'utf8')
 
 
 /**
@@ -4007,6 +3891,10 @@ else:
     const looksLikeAssembly = typeof model === 'string' && /^asm-\d+$/i.test(model.trim())
     if (explicit || looksLikeAssembly) {
       const want = explicit || model.trim()
+      // After a restart assemblies are lazy; sheet/export/check named an
+      // assembly before anything hydrated it and got assembly_not_found
+      // (issue #56 item 2) even though the record is on disk.
+      await bridge.hydrateAssemblies()
       let record
       try {
         record = findAssembly(want)
@@ -4030,6 +3918,7 @@ else:
       if (doc) return { py: doc }
       // A title is an acceptable name too, but only when it is unambiguous.
       try {
+        await bridge.hydrateAssemblies()
         const record = findAssembly(model)
         if (record) return assemblyShapes(record)
       } catch {}
@@ -4270,6 +4159,14 @@ else:
       const src = srcInfo.py
       const wanted = Array.isArray(views) && views.length ? views : ['front', 'top', 'right']
       const matMap = materials && typeof materials === 'object' ? materials : {}
+      // Title block fallback: the drawn thing's name, not the output file's
+      // temp name (issue #56 item 3).
+      const titleText = typeof title === 'string' && title.trim()
+        ? title
+        : (srcInfo.meta?.title
+          || (typeof model === 'string' && model ? model : '')
+          || (typeof assembly === 'string' && assembly ? assembly : '')
+          || (typeof source === 'string' && source ? basename(source).replace(/\.[^.]+$/, '') : ''))
       const py = `${PRELUDE}
 ${src}
 import os, re, TechDraw
@@ -4304,27 +4201,42 @@ else:
         _FRAME = bool(${frame === false ? 'False' : 'True'})
         _avail_h = _SH - 2 * _M - ((_TBH + 6.0) if _FRAME else 0.0)
         _first = str(${JSON.stringify(String(projection || 'first').toLowerCase())}).lower() != "third"
+        # Layout gaps and margins are drawing millimetres, not model units: a
+        # small scale used to shrink the gap along with the views while labels
+        # and dimension text stayed fixed, so at 1:1.5/A4 they collided with the
+        # frame and each other (issue #56 item 5).
+        _PAD_L = 1.0
+        _PAD_R = 14.0
+        _PAD_T = 10.0
+        _PAD_B = 16.0
+        _GAP_X = 18.0
+        _GAP_Y = 20.0
+        _CAV_W = max(_avail_w - _PAD_L - _PAD_R, 1.0)
+        _CAV_H = max(_avail_h - _PAD_T - _PAD_B, 1.0)
 
-        def _unit_cells():
-            # Cells at scale 1: the fit is measured against the whole block
-            # (front plus the neighbour below/beside it), not one view — a
-            # single-view estimate let an explicit scale push rows out of frame.
+        def _cell_pos(_v):
             _fw, _fh = _views["front"]["ext"] if "front" in _views else (0.0, 0.0)
+            if _v == "front":
+                return (0.0, 0.0)
+            if _v == "top":
+                return (0.0, _fh * _scale + _GAP_Y) if _first else (0.0, -(_views[_v]["ext"][1] * _scale + _GAP_Y))
+            return (_fw * _scale + _GAP_X, 0.0) if not _first else (-(_views[_v]["ext"][0] * _scale + _GAP_X), 0.0)
+
+        def _cells_at(_s):
             _c = {}
             for _v in _wanted:
                 _w, _h = _views[_v]["ext"]
-                if _v == "front":
-                    _c[_v] = (0.0, 0.0, _w, _h)
-                elif _v == "top":
-                    _c[_v] = (0.0, (_fh + _GAP) if _first else -(_h + _GAP), _w, _h)
-                else:
-                    _c[_v] = ((_fw + _GAP) if not _first else -(_w + _GAP), 0.0, _w, _h)
+                _x, _y = _cell_pos(_v)
+                _c[_v] = (_x, _y, _w * _s, _h * _s)
             return _c
 
-        _uc = _unit_cells()
-        _uw = max(c[0] + c[2] for c in _uc.values()) - min(c[0] for c in _uc.values())
-        _uh = max(c[1] + c[3] for c in _uc.values()) - min(c[1] for c in _uc.values())
-        _fit = min(_avail_w / max(_uw, 1e-6), _avail_h / max(_uh, 1e-6))
+        _fw0, _fh0 = _views["front"]["ext"] if "front" in _views else (0.0, 0.0)
+        _n_top = 1 if "top" in _wanted else 0
+        _n_right = 1 if "right" in _wanted else 0
+        _model_w = _fw0 + ((_views["right"]["ext"][0]) if _n_right else 0.0)
+        _model_h = _fh0 + ((_views["top"]["ext"][1]) if _n_top else 0.0)
+        _fit = min((_CAV_W - _n_right * _GAP_X) / max(_model_w, 1e-6),
+                   (_CAV_H - _n_top * _GAP_Y) / max(_model_h, 1e-6))
         # GB/T 14690 (ISO 5455) scales: preferred 1:1, 1:2, 1:5, 1:10, 2:1, 5:1
         # plus the allowed intermediate ones (1:1.5, 1:2.5, 1:3, 1:4, 1:6,
         # 2:1.5). A shop rejects anything else — the old fallback handed back
@@ -4370,11 +4282,13 @@ else:
             _ex = _views[view]["ext"]
             return (_ex[0] * _scale, _ex[1] * _scale)
 
-        _cells = {v: (c[0] * _scale, c[1] * _scale, c[2] * _scale, c[3] * _scale) for v, c in _uc.items()}
+        _cells = _cells_at(_scale)
         _minx = min(c[0] for c in _cells.values()); _miny = min(c[1] for c in _cells.values())
         _maxx = max(c[0] + c[2] for c in _cells.values()); _maxy = max(c[1] + c[3] for c in _cells.values())
-        _offx = _M + (_avail_w - (_maxx - _minx)) / 2.0 - _minx
-        _offy = _M + (_avail_h - (_maxy - _miny)) / 2.0 - _miny
+        _cw = _maxx - _minx
+        _ch = _maxy - _miny
+        _offx = _M + _PAD_L + (_CAV_W - _cw) / 2.0 - _minx
+        _offy = _M + _PAD_T + (_CAV_H - _ch) / 2.0 - _miny
 
         _views_svg = []; _dims_svg = []; _labels = []; _dim_list = []; _layout = []
         _dims_flag = bool(${dims === false ? 'False' : 'True'})
@@ -4574,7 +4488,7 @@ else:
                       _M + 2.0, _M + 2.0, _SW - 2 * _M - 4.0, _SH - 2 * _M - 4.0))
         _tb_x = _SW - _M - _TBW
         _tb_y = _SH - _M - _TBH
-        _title = str(${JSON.stringify(typeof title === 'string' ? title : '')}) or os.path.splitext(os.path.basename(${JSON.stringify(target)}))[0]
+        _title = str(${JSON.stringify(titleText)}) or os.path.splitext(os.path.basename(${JSON.stringify(target)}))[0]
         _number = str(${JSON.stringify(typeof number === 'string' ? number : '')})
         _material = str(${JSON.stringify(typeof material === 'string' ? material : '')})
         if _INS and not _material:
@@ -4771,41 +4685,34 @@ for _i, _s in enumerate(_shapes):
     # hole in the skin. Counting it as boundary made every drilled part fail
     # (issue #49: 4 holes -> "4 boundary/non-manifold edges").
     def _is_seam(_e):
+        # A seam is an edge that sits on the parametric wrap (u or v boundary)
+        # of a face whose surface is closed in that direction: it belongs to
+        # one face but is not a hole in the skin. Judge it by the surface
+        # parameter at the edge midpoint against the face's parameter range,
+        # instead of guessing from the curve type — that missed torus and
+        # BSpline/cone seams (issue #56: mug reported boundary edges).
         try:
-            if type(_e.Curve).__name__ != "Line":
+            _faces = _s.ancestorsOfType(_e, Part.Face)
+            if len(_faces) != 1:
                 return False
-            _vs = _e.Vertexes
-            if len(_vs) < 2:
+            _f = _faces[0]
+            _sf = getattr(_f, "Surface", None)
+            if _sf is None:
                 return False
-            _p0 = _vs[0].Point
-            _p1 = _vs[-1].Point
-            for _f in _s.Faces:
-                _sf = getattr(_f, "Surface", None)
-                if _sf is None or type(_sf).__name__ not in ("Cylinder", "Cone", "Sphere"):
-                    continue
-                try:
-                    if not _sf.isUClosed():
-                        continue
-                except Exception:
-                    continue
-                if type(_sf).__name__ == "Cylinder":
-                    _base = _sf.Center
-                    _ax = _sf.Axis
-                    _r = float(_sf.Radius)
-                else:
-                    _base = _sf.Center
-                    _ax = _sf.Axis
-                    _r = float(getattr(_sf, "Radius", 0.0))
-                if _r <= 0.0:
-                    continue
-
-                def _on(_p):
-                    _d = Vector(_p.x - _base.x, _p.y - _base.y, _p.z - _base.z)
-                    _t = _d.dot(_ax)
-                    _perp = Vector(_d.x - _ax.x * _t, _d.y - _ax.y * _t, _d.z - _ax.z * _t)
-                    return abs(_perp.Length - _r) < 1e-4
-                if _on(_p0) and _on(_p1):
-                    return True
+            _pr = _f.ParameterRange
+            try:
+                _p = _e.valueAt((_e.FirstParameter + _e.LastParameter) * 0.5)
+            except Exception:
+                _p = _e.Curve.value((_e.FirstParameter + _e.LastParameter) * 0.5)
+            _u, _v = _sf.parameter(_p)
+            _eps_u = 1e-4 * max(1.0, abs(_pr[1] - _pr[0]))
+            _eps_v = 1e-4 * max(1.0, abs(_pr[3] - _pr[2]))
+            _on_u = abs(_u - _pr[0]) < _eps_u or abs(_u - _pr[1]) < _eps_u
+            _on_v = abs(_v - _pr[2]) < _eps_v or abs(_v - _pr[3]) < _eps_v
+            if _on_u and _sf.isUClosed():
+                return True
+            if _on_v and _sf.isVClosed():
+                return True
             return False
         except Exception:
             return False
@@ -5357,7 +5264,18 @@ else:
         format: { type: 'string', description: 'png (default) or svg (just returns the SVG path).' },
         width: { type: 'number', description: 'Image width in px, default 1200 (cap 4000). Height follows the sheet aspect.' },
         size: { type: 'string', description: 'When rendering a fresh sheet: A4 (default), A3 or A2.' },
-        title: { type: 'string', description: 'When rendering a fresh sheet: part name for the title block.' },
+        title: { type: 'string', description: 'When rendering a fresh sheet: part name for the title block. Defaults to the model/assembly name or the source file name.' },
+        number: { type: 'string', description: 'When rendering a fresh sheet: drawing number for the title block.' },
+        material: { type: 'string', description: 'When rendering a fresh sheet: material text for the title block.' },
+        materials: { type: 'object', description: 'When rendering a fresh sheet: part name -> material text for the BOM table.' },
+        scale: { type: 'number', description: 'When rendering a fresh sheet: drawing scale factor; omitted fits the sheet.' },
+        projection: { type: 'string', description: 'When rendering a fresh sheet: first (default) or third angle.' },
+        views: { type: 'array', items: { type: 'string' }, description: 'When rendering a fresh sheet: subset of ["front","top","right"].' },
+        frame: { type: 'boolean', description: 'When rendering a fresh sheet: draw the frame and title block (default true).' },
+        dims: { type: 'boolean', description: 'When rendering a fresh sheet: draw overall dimensions.' },
+        bom: { type: 'boolean', description: 'When rendering a fresh sheet (assembly): draw the BOM table and balloons.' },
+        holes: { type: 'boolean', description: 'When rendering a fresh sheet (single part): detect and call out through holes.' },
+        dxf: { type: 'boolean', description: 'When rendering a fresh sheet: also write a sidecar .dxf.' },
       },
       additionalProperties: false,
     },
@@ -5365,15 +5283,42 @@ else:
       schema: { type: 'object', properties: { ok: { type: 'boolean' }, image: { type: 'string' }, width: { type: 'number' }, height: { type: 'number' }, bytes: { type: 'number' }, published: { type: 'boolean' } } },
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
-    execute: async ({ svg, source, model, assembly, target, format, width, size, title }) => {
+    execute: async ({ svg, source, model, assembly, target, format, width, size, title, number, material, materials, scale, projection, views, frame, dims, bom, holes, dxf }) => {
       const want = String(format ?? 'png').toLowerCase()
       let svgPath = typeof svg === 'string' && svg ? svg : null
       if (svgPath && !existsSync(svgPath)) return { ok: false, code: 'file_missing', error: `没有这张 SVG：${svgPath}` }
       if (!svgPath) {
         if (!source && !model && !assembly) return { ok: false, code: 'file_missing', error: '给 svg，或者 source / model / assembly 三选一' }
         const tmp = join(tmpdir(), `cad-preview-${process.pid}-${Date.now()}.svg`)
+        // The title must come from the thing being drawn, never from the temp
+        // SVG's file name (issue #56 item 3: cad-preview-<pid>-<ts> ended up in
+        // the title block).
+        let sheetTitle = typeof title === 'string' && title.trim() ? title : ''
+        if (!sheetTitle) {
+          try {
+            if (source) {
+              sheetTitle = basename(source).replace(/\.[^.]+$/, '')
+            } else if (assembly) {
+              await bridge.hydrateAssemblies()
+              const rec = findAssembly(assembly)
+              sheetTitle = rec?.title || rec?.id || assembly
+            } else if (model) {
+              const isAsm = /^asm-\d+$/i.test(String(model).trim()) || (() => {
+                try { return Boolean(findAssembly(model)) } catch { return false }
+              })()
+              if (isAsm) {
+                await bridge.hydrateAssemblies()
+                const rec = findAssembly(model)
+                sheetTitle = rec?.title || rec?.id || model
+              } else {
+                sheetTitle = model
+              }
+            }
+          } catch { sheetTitle = assembly || model || '' }
+        }
         const sheet = await sheetToolDef.execute({
-          source, model, assembly, target: tmp, size: size ?? 'A4', title,
+          source, model, assembly, target: tmp, size: size ?? 'A4', title: sheetTitle,
+          number, material, materials, scale, projection, views, frame, dims, bom, holes, dxf,
         }, {})
         if (!sheet?.ok) return { ok: false, code: sheet?.code ?? 'kernel_failed', error: sheet?.error ?? 'sheet 出图失败' }
         svgPath = sheet.path
@@ -8454,3 +8399,4 @@ __out = {"ok": True, "exported": ${targetJson}, "volume": round(scene.Volume, 3)
 // Test seam: the platform-dependent discovery is pure over (platform, env), so
 // the suite can assert the Windows rules without a Windows box.
 export const __binSearch = { freeCadDirsUnder, searchDirs, pathDirs, probeBinary, commandExists, BINARY_NAMES, PACKAGERS }
+export { FreeCadBridge }

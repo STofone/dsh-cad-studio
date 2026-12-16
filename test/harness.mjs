@@ -2294,6 +2294,20 @@ endsolid t
   ok('assembly: scene file keeps its metadata', asmDisk.assembly && asmDisk.assembly.id === asm.assembly, JSON.stringify(asmDisk.assembly && asmDisk.assembly.id))
   ok('assembly: scene file keeps the joints', Array.isArray(asmDisk.assembly?.joints) && asmDisk.assembly.joints.length === 1, String(asmDisk.assembly?.joints?.length))
 
+  // #56 (2): a fresh process (restart) must find the assembly when sheet/check
+  // names it — assemblies are lazy on disk and srcFrom used to skip hydration.
+  {
+    const { execFileSync } = await import('node:child_process')
+    const worker = join(HERE, 'journal-worker.mjs')
+    const raw = execFileSync(process.execPath, [worker, 'asm-sheet', asm.assembly], {
+      encoding: 'utf8', env: { ...process.env, CAD_STUDIO_DATA_DIR: DATA_DIR, TMPDIR: TMPROOT },
+    })
+    const line = raw.trim().split('\n').pop() || '{}'
+    const res = JSON.parse(line)
+    ok('sheet: a fresh process hydrates an assembly on disk (no assembly_not_found)',
+      res.ok === true, JSON.stringify(res).slice(0, 200))
+  }
+
   // (2b) #42: the assembly sheet must ship a BOM table and one balloon per
   // instance per view; a part with holes must be called out; preview must
   // either render a PNG or name the missing browser.
@@ -2358,6 +2372,18 @@ endsolid t
     JSON.stringify(chkDrilled.solids?.[0] || chkDrilled.problems))
 
 
+  // #56: torus and BSpline/loft seams are seams too. The old check only knew
+  // Line seams on Cylinder/Cone/Sphere, so a torus or loft was reported open.
+  const chkTorus = await call('cad_studio_check', { code: 'import Part\nscene = Part.makeTorus(30, 8)' })
+  ok('check: a torus is watertight (its two seams are not boundary edges)',
+    chkTorus.ok === true && chkTorus.solids?.[0]?.boundaryEdges === 0 && chkTorus.solids?.[0]?.nonManifoldEdges === 0,
+    JSON.stringify(chkTorus.solids?.[0] || chkTorus.problems))
+  const loftCode = 'import Part\n_w = [Part.Wire(Part.makeCircle(10, FreeCAD.Vector(0,0,0))), Part.Wire(Part.makeCircle(14, FreeCAD.Vector(0,0,20)))]\nscene = Part.makeLoft(_w, True)'
+  const chkLoft = await call('cad_studio_check', { code: loftCode })
+  ok('check: a loft (BSpline seam) is watertight',
+    chkLoft.ok === true && chkLoft.solids?.[0]?.boundaryEdges === 0,
+    JSON.stringify(chkLoft.solids?.[0] || chkLoft.problems))
+
   // #49.2: a corner fillet is a partial cylinder; a cup's inner wall is capped
   // by its base. Neither is a through hole.
   const filletPlate = 'import Part\n_b = Part.makeBox(100, 60, 10)\n_ve = [e for e in _b.Edges if abs(e.Vertexes[0].Point.z - e.Vertexes[1].Point.z) > 9]\n_b = _b.makeFillet(8.0, _ve)\nfor _x, _y in ((30,30),(70,30)):\n    _b = _b.cut(Part.makeCylinder(3, 10).translate(FreeCAD.Vector(_x, _y, 0)))\nscene = _b'
@@ -2368,6 +2394,53 @@ endsolid t
   const cup = 'import Part\n_c = Part.makeCylinder(40, 90)\n_i = Part.makeCylinder(34, 80).translate(FreeCAD.Vector(0, 0, 10))\nscene = _c.cut(_i)'
   const cupSheet = await call('cad_studio_sheet', { target: join(TMPROOT, 'harness_cup.svg'), code: cup, size: 'A4' })
   ok('sheet: a cup inner wall is not a through hole', cupSheet.ok === true && (cupSheet.holes || []).length === 0, JSON.stringify(cupSheet.holes))
+
+  // #56 (3)+(4): preview passes sheet options through and never puts the temp
+  // SVG name into the title block.
+  const pvTitle = await call('cad_studio_preview', { source: wide, format: 'svg', size: 'A4' })
+  const pvTitleSvg = pvTitle.ok ? readFileSync(pvTitle.image, 'utf8') : ''
+  ok('preview: title block uses the source name, not the temp file name',
+    pvTitle.ok === true && pvTitleSvg.includes('harness_wide') && !pvTitleSvg.includes('cad-preview-'),
+    JSON.stringify(pvTitle).slice(0, 160))
+  const pvOpts = await call('cad_studio_preview', {
+    source: wide, format: 'svg', size: 'A4', title: '箱体', number: 'DWG-01',
+    material: '6061-T6', scale: 0.5, dims: false,
+  })
+  const pvOptsSvg = pvOpts.ok ? readFileSync(pvOpts.image, 'utf8') : ''
+  ok('preview: title/number/material/scale/dims reach the sheet',
+    pvOpts.ok === true && pvOptsSvg.includes('箱体') && pvOptsSvg.includes('DWG-01')
+    && pvOptsSvg.includes('6061-T6') && pvOptsSvg.includes('比例 1:2') && !pvOptsSvg.includes('>260<'),
+    JSON.stringify(pvOpts).slice(0, 160))
+  const pvAsm = await call('cad_studio_preview', {
+    assembly: asm.assembly, format: 'svg', size: 'A4', materials: { blk: '6061-T6' }, number: 'A-56', scale: 0.5,
+  })
+  const pvAsmSvg = pvAsm.ok ? readFileSync(pvAsm.image, 'utf8') : ''
+  ok('preview: assembly options reach the sheet (title, number, BOM material)',
+    pvAsm.ok === true && pvAsmSvg.includes('harness_issue5_asm') && pvAsmSvg.includes('A-56') && pvAsmSvg.includes('6061-T6'),
+    JSON.stringify(pvAsm).slice(0, 200))
+
+  // #56 (5): label / dimension bands must fit inside the frame at 1:1.5 A4.
+  const bandOk = (s) => (s.layout || []).every((v) =>
+    v.y - 6.5 >= 11.5 && v.y + v.h + 14.0 <= 241.5 && v.x + v.w + 14.0 <= 287.5)
+  const layoutA4 = await call('cad_studio_sheet', {
+    target: join(TMPROOT, 'harness_layout_a4.svg'), code: 'import Part\nscene = Part.makeBox(60, 20, 20)',
+    size: 'A4', scale: 1.5, title: '马克杯',
+  })
+  ok('sheet: A4 1:1.5 views leave room for labels and dimensions inside the frame',
+    layoutA4.ok === true && near(layoutA4.scale, 1.5, 1e-6) && bandOk(layoutA4),
+    JSON.stringify({ scale: layoutA4.scale, layout: layoutA4.layout }))
+  const lay = layoutA4.layout || []
+  const fv = lay.find((v) => v.view === 'front'), tv = lay.find((v) => v.view === 'top')
+  ok('sheet: A4 1:1.5 top-view label clears the front-view dimension text',
+    Boolean(fv && tv) && (tv.y - 3.0) - (fv.y + fv.h + 13.2) >= 2.0,
+    JSON.stringify({ front: fv, top: tv }))
+  const layoutAsm = await call('cad_studio_sheet', {
+    assembly: asm.assembly, target: join(TMPROOT, 'harness_layout_asm.svg'), size: 'A3', scale: 1.5,
+  })
+  ok('sheet: A3 assembly labels and dimensions stay inside the frame',
+    layoutAsm.ok === true && near(layoutAsm.scale, 1.5, 1e-6) && (layoutAsm.layout || []).every((v) =>
+      v.y - 6.5 >= 11.5 && v.y + v.h + 14.0 <= 241.5 && v.x + v.w + 14.0 <= 407.5),
+    JSON.stringify({ scale: layoutAsm.scale, layout: layoutAsm.layout }))
 
   // #49.3: the ring centre is the area centroid, not the sampled-vertex mean.
   const secCentre = await call('cad_studio_section', { code: 'import Part\nscene = Part.makeBox(100, 60, 10)', axis: 'Z', at: 5 })
@@ -3192,6 +3265,22 @@ for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [di
   ok('every tool declares its output schema', noOut.length === 0, noOut.join(' '))
 }
 
+
+// #57 resident-worker lifecycle: timeout kills the kernel with a clear error and
+// does not re-run the hung job, a crash falls back and is reported, and the next
+// call boots a fresh kernel.
+{
+  const { execFileSync } = await import('node:child_process')
+  const raw = execFileSync(process.execPath, [join(HERE, 'bridge-worker.mjs')], {
+    encoding: 'utf8', env: { ...process.env, CAD_STUDIO_DATA_DIR: join(DATA_DIR, 'worker-lifecycle') },
+  })
+  const bw = JSON.parse(raw.trim().split('\n').pop() || '{}')
+  ok('worker: warm job runs in the resident kernel', bw.warmOk === true && Number.isFinite(bw.warmPid), `pid=${bw.warmPid}`)
+  ok('worker: a hung job is killed with a clear timeout error', bw.timeoutOk === false && /超时/.test(bw.timeoutError || '') && bw.timeoutMs < 8000, `ms=${bw.timeoutMs} err=${bw.timeoutError}`)
+  ok('worker: the killed kernel process is gone', bw.killedPidDead === true)
+  ok('worker: the next call boots a fresh kernel and succeeds', bw.restartOk === true && Number.isFinite(bw.restartedPid) && bw.restartedPid !== bw.warmPid, `pid ${bw.warmPid} -> ${bw.restartedPid}`)
+  ok('worker: a crashing job fails and the next call recovers', bw.crashOk === false && bw.afterCrashOk === true && bw.afterCrashPid !== bw.restartedPid, `pid ${bw.restartedPid} -> ${bw.afterCrashPid}`)
+}
 
 ok('all tools unregistered on dispose', tools.size === 0, [...tools.keys()].join(','))
 
