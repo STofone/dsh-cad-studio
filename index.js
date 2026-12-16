@@ -2319,13 +2319,14 @@ class FreeCadBridge {
     // in a fresh globals dict (state from one job must not leak into the next),
     // and report exceptions on a marker line. The job code itself prints the
     // BEGIN/END payload the one-shot path prints.
-    // The worker runtime lives in py/worker.py; markers travel as argv so the
-    // two files stay in sync with the BEGIN/END constants above.
+    // The worker runtime lives in py/worker.py; markers travel as environment
+    // variables because FreeCADCmd's sys.argv shape differs across platforms
+    // and versions (Windows: exe + script + args; Linux 0.20: script only).
     const wpath = join(PLUGIN_DIR, 'py', 'worker.py')
-    const child = spawn(bin, [wpath, BEGIN, END], {
+    const child = spawn(bin, [wpath], {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
-      env: { ...process.env, PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8' },
+      env: { ...process.env, PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8', CAD_STUDIO_BEGIN: BEGIN, CAD_STUDIO_END: END },
     })
     const w = { child, pending: [], buf: '', errBuf: '' }
     // The kernel is long-lived, but a caller that only wanted one job must still
@@ -2417,12 +2418,16 @@ class FreeCadBridge {
         const child = spawn(bin, [script], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, PYTHONUNBUFFERED: '1' } })
         let out = ''
         let err = ''
-        const timer = setTimeout(() => killTree(child), timeoutMs)
+        let timedOut = false
+        // A kernel that ignores the timeout is killed and reported as such,
+        // whether the job ran in the resident kernel or in a one-shot process
+        // (Windows used to fall through here with an empty error message).
+        const timer = setTimeout(() => { timedOut = true; killTree(child) }, timeoutMs)
         child.stdout.on('data', (b) => { out += b })
         child.stderr.on('data', (b) => { err += b })
         child.on('close', (rc) => {
           clearTimeout(timer)
-          resolvePromise({ rc, out, err })
+          resolvePromise({ rc, out, err, timedOut })
         })
         child.on('error', (e) => {
           clearTimeout(timer)
@@ -2462,7 +2467,10 @@ if not (isinstance(globals().get("__out"), dict) and __out.get("scene")):
 `
     const wrapped = `${code}\n${autoScene}\nimport json as __json\n_payload = __out if "__out" in globals() else {"ok": True}
 print("${BEGIN}" + __json.dumps(_safe(_payload)) + "${END}", flush=True)\n`
-    const reuse = cfg.reuseWorker !== false && process.platform !== 'win32'
+    // The resident kernel runs on Windows too (freecadcmd.exe speaks the same
+    // stdin/stdout protocol; verified on a real Windows VM with warm, timeout,
+    // restart and crash-recovery jobs) — no platform exception here.
+    const reuse = cfg.reuseWorker !== false
     let result
     if (reuse) {
       this.workerJobs += 1
@@ -2491,7 +2499,10 @@ print("${BEGIN}" + __json.dumps(_safe(_payload)) + "${END}", flush=True)\n`
         const message = freecadException(rawErr)
         const failure = { ok: false, stderr: rawErr.trim(), stdout: result.out.slice(-4000), exitCode: result.rc }
         if (message) failure.error = message
-        else if (/job timed out after/.test(rawErr)) failure.error = `FreeCAD 内核执行超时（${cfg.timeoutMs} ms），已终止内核进程，下一次调用会自动重启`
+        else if (result.timedOut || /job timed out after/.test(rawErr)) {
+          failure.timedOut = true
+          failure.error = `FreeCAD 内核执行超时（${cfg.timeoutMs} ms），已终止内核进程，下一次调用会自动重启`
+        }
         const hint = hintForException(message)
         if (hint) failure.hint = hint
         return failure

@@ -1,15 +1,32 @@
 # Resident kernel worker: reads one JSON job per line from stdin, execs it in a
-# fresh globals dict, and reports exceptions on a marker line. The markers are
-# passed as argv[1]/argv[2] by index.js (BEGIN/END constants).
+# fresh globals dict, and reports exceptions on a marker line. index.js passes
+# the markers in the environment: FreeCADCmd puts its own path in sys.argv
+# (Windows: argv[0]=freecadcmd.exe, then the script; Linux 0.20: argv=[script]
+# only, extra args dropped), so argv positions are not portable.
 import sys, json, traceback, os
 
-_BEGIN = sys.argv[1] if len(sys.argv) > 1 else "###CAD_STUDIO_RESULT###"
-_END = sys.argv[2] if len(sys.argv) > 2 else "###CAD_STUDIO_END###"
+_BEGIN = os.environ.get("CAD_STUDIO_BEGIN", "###CAD_STUDIO_RESULT###")
+_END = os.environ.get("CAD_STUDIO_END", "###CAD_STUDIO_END###")
 
-for line in sys.stdin:
+# Read raw bytes and decode UTF-8 ourselves: on Windows (freecadcmd 1.1) the
+# embedded Python leaves sys.stdin on the console code page even with
+# PYTHONIOENCODING=utf-8, so job code with Chinese comments/strings came back as
+# lone surrogates (compile -> UnicodeEncodeError) or an unparseable line that
+# was silently dropped (caller waited out its whole timeout).
+_stdin = getattr(sys.stdin, "buffer", None) or sys.stdin
+for line in _stdin:
     try:
+        if isinstance(line, (bytes, bytearray)):
+            line = line.decode("utf-8")
         job = json.loads(line)
-    except Exception:
+    except Exception as exc:
+        # Never drop a job silently: answer with a visible failure.
+        try:
+            _bad = _BEGIN + json.dumps({"ok": False, "error": "worker could not read the job line: %s: %s" % (type(exc).__name__, exc)}) + _END + "\n"
+            sys.stdout.write(_bad)
+            sys.stdout.flush()
+        except BaseException:
+            pass
         continue
     g = {"__name__": "__cad_job__", "os": os}
     try:
