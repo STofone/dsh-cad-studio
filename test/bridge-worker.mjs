@@ -41,5 +41,16 @@ out.afterCrashOk = Boolean(afterCrash.ok)
 out.afterCrashPid = bridge.worker?.child?.pid ?? null
 out.warmPidAfterRestart = out.restartedPid
 
+// One-shot path (reuseWorker:false, and the Windows fallback for a missing
+// kernel): a hung job must also end with the timeout sentence, not an empty
+// error. This is what the Windows VM caught on 2026-12-16.
+const one = new FreeCadBridge(() => ({ timeoutMs: 1500, reuseWorker: false }), quiet)
+const t1 = Date.now()
+const shot = await one.run(PRELUDE + '\nimport time\ntime.sleep(30)', { publish: false })
+out.oneShotTimeoutOk = shot.ok === false && /超时/.test(shot.error || '')
+out.oneShotTimeoutMs = Date.now() - t1
+out.oneShotTimeoutError = shot.error ?? ''
+one.killWorker()
+
 console.log(JSON.stringify(out))
 bridge.killWorker()

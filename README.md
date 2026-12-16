@@ -73,7 +73,7 @@ npm 包：<https://www.npmjs.com/package/dsh-cad-studio>（`dsh plugin` / DSH �
 | `dataDir` | `''`（= `$DSH_HOME/cad-studio`） | 场景/外观/撤销日志/BREP 缓存放哪；也可用环境变量 `CAD_STUDIO_DATA_DIR` |
 | `autoOpen` | `'session'` | 面板何时自己占位右栏：`session` = 只有做 CAD 的会话（默认）、`always` = 每个会话、`off` = 从不（页签留在「+」菜单里） |
 | `trustedHosts` | `[]` | 额外允许访问 `/cad-studio/*` 的主机名（本机回环默认允许） |
-| `reuseWorker` | `true`（非 Windows） | 复用同一个 `freecadcmd` 进程跑脚本，省掉每次约 1 秒冷启动；出异常自动降级为一次性进程。环境变量 `CAD_STUDIO_REUSE_WORKER=0` 可关 |
+| `reuseWorker` | `true` | 复用同一个 `freecadcmd` 进程跑脚本，省掉每次约 1 秒冷启动；出异常自动降级为一次性进程。环境变量 `CAD_STUDIO_REUSE_WORKER=0` 可关 |
 | `workerMaxJobs` | `400` | 单个常驻内核最多跑多少个任务后回收（内核状态被脚本改脏时总还有上限） |
 
 `autoOpen: 'session'` 的判据是宿主侧的两个信号：这个会话最近一次发布过场景（`lastSession`），或它拥有更早发布过的场景。也就是说——只有真正在这里建过模的对话，右栏才会自动让出位置；别的对话不受打扰。

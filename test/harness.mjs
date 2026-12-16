@@ -3280,6 +3280,7 @@ for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [di
   ok('worker: the killed kernel process is gone', bw.killedPidDead === true)
   ok('worker: the next call boots a fresh kernel and succeeds', bw.restartOk === true && Number.isFinite(bw.restartedPid) && bw.restartedPid !== bw.warmPid, `pid ${bw.warmPid} -> ${bw.restartedPid}`)
   ok('worker: a crashing job fails and the next call recovers', bw.crashOk === false && bw.afterCrashOk === true && bw.afterCrashPid !== bw.restartedPid, `pid ${bw.restartedPid} -> ${bw.afterCrashPid}`)
+  ok('worker: the one-shot timeout also names the timeout', bw.oneShotTimeoutOk === true && bw.oneShotTimeoutMs < 8000, `ms=${bw.oneShotTimeoutMs} err=${bw.oneShotTimeoutError}`)
 }
 
 ok('all tools unregistered on dispose', tools.size === 0, [...tools.keys()].join(','))
