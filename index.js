@@ -236,8 +236,14 @@ function diagnose(bridge, cfg = {}) {
 function killTree(child) {
   if (!child || child.exitCode !== null) return
   if (process.platform === 'win32' && child.pid) {
-    try { spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }) } catch {}
-    try { child.kill() } catch {}
+    // taskkill /T /F already took the tree down. Calling child.kill() afterwards
+    // on Windows surfaces an async 'kill EPERM' error event for the now-dead pid,
+    // which used to resolve the one-shot timeout as a bare failure with no
+    // message (Windows VM, 2026-12-16). Only fall back to kill() when taskkill
+    // itself failed.
+    let down = false
+    try { down = spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).status === 0 } catch {}
+    if (!down) { try { child.kill() } catch {} }
     return
   }
   try { child.kill('SIGKILL') } catch {}
@@ -2431,7 +2437,7 @@ class FreeCadBridge {
         })
         child.on('error', (e) => {
           clearTimeout(timer)
-          resolvePromise({ rc: -1, out, err: String(e?.message ?? e) })
+          resolvePromise({ rc: -1, out, err: String(e?.message ?? e), timedOut })
         })
       })
     } finally {
@@ -2498,8 +2504,12 @@ print("${BEGIN}" + __json.dumps(_safe(_payload)) + "${END}", flush=True)\n`
         const rawErr = result.err.slice(-4000)
         const message = freecadException(rawErr)
         const failure = { ok: false, stderr: rawErr.trim(), stdout: result.out.slice(-4000), exitCode: result.rc }
-        if (message) failure.error = message
-        else if (result.timedOut || /job timed out after/.test(rawErr)) {
+        if (result.timedOut) {
+          // We killed it; whatever the dying kernel printed to stderr is noise.
+          failure.timedOut = true
+          failure.error = `FreeCAD 内核执行超时（${cfg.timeoutMs} ms），已终止内核进程，下一次调用会自动重启`
+        } else if (message) failure.error = message
+        else if (/job timed out after/.test(rawErr)) {
           failure.timedOut = true
           failure.error = `FreeCAD 内核执行超时（${cfg.timeoutMs} ms），已终止内核进程，下一次调用会自动重启`
         }
