@@ -2,6 +2,7 @@
 
 - **Windows 上实测常驻内核可用，默认启用**：去掉 `process.platform !== 'win32'` 例外。在 win-cad 真机（FreeCAD 1.1.4 / Node 22.11）直接调用常驻路径验证：热任务复用同一进程（pid 10212）、超时 1.5 s 杀掉该 pid 且下一任务用新 pid（7860）成功、崩溃回退与恢复通过。Windows 之前 606 passed / 4 failed（全部是 worker 那组），修后预期 611/0。
 - **一次性进程超时不再返回空错误**：原先 `_runOneShot` 定时器杀进程后 `close` 只回 `rc`，Windows 单次模式（以及 `reuseWorker:false`）超时得到 `error:""`；现在带 `timedOut` 标记并给出统一的「FreeCAD 内核执行超时（… ms），已终止内核进程，下一次调用会自动重启」。`bridge-worker.mjs` 增加一次 one-shot 超时断言。
+- **修 Windows 一次性超时的 `kill EPERM`**：`killTree` 先 `taskkill /T /F` 再 `child.kill()`，后者在 Windows 上对已死 pid 异步抛 `kill EPERM`，被 `_runOneShot` 的 `error` 监听当成 spawn 失败 resolve，丢掉了 `timedOut`（真机表现为 `ms=1812 err=`）。现在 taskkill 成功不再重复 kill，`error` 分支带 `timedOut`，`run()` 里超时判定优先于 stderr 推导；harness 断言补 `timedOut` 标志。Windows 真机全量 harness **611 passed, 0 failed**。
 
 ## 0.46.3
 
