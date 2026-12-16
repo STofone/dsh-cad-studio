@@ -50,6 +50,7 @@ const shot = await one.run(PRELUDE + '\nimport time\ntime.sleep(30)', { publish:
 out.oneShotTimeoutOk = shot.ok === false && /超时/.test(shot.error || '')
 out.oneShotTimeoutMs = Date.now() - t1
 out.oneShotTimeoutError = shot.error ?? ''
+out.oneShotTimeoutFlag = shot.timedOut === true
 one.killWorker()
 
 console.log(JSON.stringify(out))
