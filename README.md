@@ -199,6 +199,9 @@ npm 包：<https://www.npmjs.com/package/dsh-cad-studio>（`dsh plugin` / DSH �
 **绝不用 `eval`、也不交给 FreeCAD**：只接受 `数字 / 变量名 / + - * / ( ) / 一元负号`，
 出现引号或函数调用的字符串一律当字面量并随后被类型校验拒掉。
 
+> **`vars` 怎么传**：变量表走 `cad_studio_doc` 的顶层 `vars`（或 `spec.vars`），特征里的数值用字符串表达式引用它们；
+> 写进 `script` 正文里的 `vars = {...}` 不是变量声明，脚本只从 `P` 读参数（`P = params`）。
+
 ## 参数说明
 
 参数仍然是扁平的 `{名: 值}`（脚本用 `P["名"]` 读），人可读的含义放在同一份文档的 `paramMeta` 里：
