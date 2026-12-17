@@ -1,3 +1,15 @@
+## 0.47.0
+
+按 2026-12-16 的接口评审（28 个工具的 schema 导出 vs 实际实现）统一了失败通道与参数形状：
+
+- **失败统一带 `code`**：`{ok:false, code, error}` 覆盖全部工具。新增 `ToolFailure` / `fail(code, error)`；`tool()` 包装在 `execute` 外兜底——`throw` 转成对应 `code`（`ToolFailure` 用它自己的，其余 `internal`），返回 `ok:false` 但漏标 `code` 的补成 `internal`。词汇表：`bad-input` / `missing` / `file_missing` / `unsupported` / `scene_model` / `no_browser` / `assembly_not_found` / `assembly_incomplete` / `kernel_failed` / `conflict` / `internal`。原先只有 9 处带 `code`（`file_missing`×3、`no_browser`×2 等），现在 24 个工具 100+ 处失败返回全部带（#42 的后续）。
+- **来源参数只定义一次**：8 个几何工具（export / sheet / measure / check / unfold / mesh / preview / section）的 `source` / `code` / `model` / `assembly` 改为共享 `...GEOM_SOURCE_PROPS`；sheet 与 preview 的 13 个出图选项（`size` 默认 A3、`projection`、`views`、`scale`、`title`、`number`、`material`、`frame`、`dims`、`dxf`、`bom`、`materials`、`holes`）改为共享 `...SHEET_OPTION_PROPS`。schema 文本单一来源，harness 断言两边逐字相等。
+- **修复 export / sheet / build 的游离 schema 键**：`assembly:` 在 3 个工具定义里误写在顶层（post-`required` 位置、顶格缩进），不在 `properties` 里，JSON 校验会静默丢掉 `assembly`；`required:` 也有两处顶格。现在全部并入 properties，`additionalProperties:false` 恢复有效。
+- **多来源互斥与存在性检查提前**：`source` / `model` / `assembly` / `code` 同时给两个 → `bad-input`；`source` 路径不存在 → `file_missing`；`open` 先判格式（`unsupported`）再看文件是否存在（`file_missing`）；`preview` 无 svg 且无来源 → `bad-input`，`svg` 与来源同给 → `bad-input`。
+- **schema 收口**：`undo` / `redo` 补 `additionalProperties:false`；`scene` 描述更新为 `list/get/delete/rename/prune`（与实现一致，`get` 缺失 id → `missing`）；`doc` 未知 action → `bad-input`；`folder` 未知 action / 缺 path → `bad-input`，rename 不存在 → `missing`，delete 非空 → `conflict`。
+- `bridge.run` 对内核失败统一 `code:"kernel_failed"`（含非 JSON payload / 超时 / worker 崩溃）；`openPath` 不存在 → `file_missing`。
+- 回归：610 → 625 断言全过（新增 13 条失败码契约 + 既有断言补 `code` 字段）；dsh-dev 容器同套 harness 625/0。
+
 ## 0.46.4
 
 - **Windows 上实测常驻内核可用，默认启用**：去掉 `process.platform !== 'win32'` 例外。在 win-cad 真机（FreeCAD 1.1.4 / Node 22.11）直接调用常驻路径验证：热任务复用同一进程（pid 10212）、超时 1.5 s 杀掉该 pid 且下一任务用新 pid（7860）成功、崩溃回退与恢复通过。Windows 之前 606 passed / 4 failed（全部是 worker 那组），修后预期 611/0。

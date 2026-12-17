@@ -270,7 +270,7 @@ npm 包：<https://www.npmjs.com/package/dsh-cad-studio>（`dsh plugin` / DSH �
 
 - **改一段，不用整段重贴**：`{action:"patch", patches:[{find:"h = 95", replace:"h = 120"}]}`。`find` 必须在脚本里**唯一命中**，命中 0 次或多次都会拒绝（并告诉你命中了几次），避免"改错了地方还以为改对了"。
 - **回退到某一版**：`{action:"revert", rev:7}` 用第 7 版记录下来的 `prev` 重算，返回前后 `volume/faces`，不是只改脚本字符串。
-- **报错会说是哪一行**：脚本异常现在返回 `{ok:false, code:"kernel", line, source_line, traceback}`，`line` 是脚本里的行号，`source_line` 是那一行的原文——不用再靠猜。
+- **报错会说是哪一行**：脚本异常现在返回 `{ok:false, code:"kernel_failed", line, source_line, traceback}`，`line` 是脚本里的行号，`source_line` 是那一行的原文——不用再靠猜。
 
 ### 实例的旋转绕哪：`pivot`
 
@@ -420,6 +420,12 @@ ok 模型目录: 跟随会话工作区（<cwd>/cad-models）
 - **`run` 不再每次冷启动一个 `freecadcmd`**：默认复用常驻内核（`reuseWorker`），跨任务保留的只有 FreeCAD 进程本身；每个任务的 globals 依然是全新的，脚本之间看不到彼此的变量。内核被脚本弄崩时下一次调用自动降级为一次性进程并重建内核。
 - **`run` 的模块白名单**：只放行 `Part` / `Import` / `Mesh` / `MeshPart` / `FreeCAD` / `Draft` / `Sketcher` / `PartDesign` 与 `math` / `json` / `statistics` 等纯计算库；`os` / `subprocess` / `sys` / `socket` 和 `__import__` 都会被拒（脚本跑在内核进程里，能开网络和文件的 API 也不该暴露给提示词）。
 - **`check` 新增 `minWall`（最小壁厚，默认 0 = 关）**：对成对的平行平面量间距，`problems` 里会写「疑似薄壁：… 平行平面间距」并进 `thinWalls`；面数 >800 的复杂件自动跳过（启发式，不是精确厚度分析）。
+- **失败统一为 `{ok:false, code, error}`**（0.47.0）：`code` 是封闭集合——`bad-input`（参数缺/冲突/未知 action/未知特征）、`missing`（按名字查不到模型/文档/场景/文件夹）、`file_missing`（给了路径但不存在）、`unsupported`（格式不支持）、`assembly_not_found`、`assembly_incomplete`、`scene_model`、`no_browser`、`kernel_failed`（FreeCAD 内核执行失败或超时）、`conflict`（写冲突/无可撤操作/锚点歧义）、`internal`（未归类的异常）。`tool()` 包装会把任何漏标 `code` 的 `ok:false` 补成 `internal`；提示词按 `code` 分支，不要再匹配中文（#42 的那套码只有一半工具在用，0.47.0 补齐到 24 个工具、100+ 处失败返回）。
+- **来源参数只有一个口径**（0.47.0）：8 个几何工具（export / sheet / measure / check / unfold / mesh / preview / section）共用 `GEOM_SOURCE_PROPS`——`source` / `code` / `model` / `assembly` 四选一（同时给两个 → `bad-input`；给了不存在的路径 → `file_missing`）；sheet 与 preview 共用 `SHEET_OPTION_PROPS`——`size`（默认 A3）/ `projection` / `views` / `scale` / `title` / `number` / `material` / `frame` / `dims` / `dxf` / `bom` / `materials` / `holes`。schema 文本由一处定义，测试断言两份相等。
+- `cad_studio_export` 的 schema 里那个游离的 `assembly` 键（0.46.x 顶格缩进、不在 `properties` 里，JSON 校验会把它丢掉）已并入共享来源；现在 `assembly` 在所有接受它的工具里都过 JSON 校验。
+- `cad_studio_undo/redo` 的 schema 补上 `additionalProperties:false`；`cad_studio_scene` 的描述与实现对齐为 `action: list / get / delete / rename / prune`（`get` 缺 id → `missing`）。
+- `cad_studio_preview` 既没 `svg` 也没来源 → `code:"bad-input"`（以前误报 `file_missing`）；`svg` 与来源同时给 → `bad-input`。
+- `cad_studio_open` 先判格式（`unsupported`）再查文件是否存在（`file_missing`）——所以不存在的 `.fcstd` 报的是格式不支持，不会先起内核。
 
 ## 开发
 
