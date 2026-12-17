@@ -8,7 +8,7 @@
 - **多来源互斥与存在性检查提前**：`source` / `model` / `assembly` / `code` 同时给两个 → `bad-input`；`source` 路径不存在 → `file_missing`；`open` 先判格式（`unsupported`）再看文件是否存在（`file_missing`）；`preview` 无 svg 且无来源 → `bad-input`，`svg` 与来源同给 → `bad-input`。
 - **schema 收口**：`undo` / `redo` 补 `additionalProperties:false`；`scene` 描述更新为 `list/get/delete/rename/prune`（与实现一致，`get` 缺失 id → `missing`）；`doc` 未知 action → `bad-input`；`folder` 未知 action / 缺 path → `bad-input`，rename 不存在 → `missing`，delete 非空 → `conflict`。
 - `bridge.run` 对内核失败统一 `code:"kernel_failed"`（含非 JSON payload / 超时 / worker 崩溃）；`openPath` 不存在 → `file_missing`。
-- 回归：610 → 625 断言全过（新增 13 条失败码契约 + 既有断言补 `code` 字段）；dsh-dev 容器同套 harness 625/0。
+- 回归：611 → 625 断言全过（新增 14 条失败码契约 + 既有断言补 `code` 字段）；dsh-dev 容器同套 harness 625/0。
 
 ## 0.46.4
 
