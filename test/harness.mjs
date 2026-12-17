@@ -126,7 +126,7 @@ ok('open publishes next scene id', opened.sceneId === 'scene-3', String(opened.s
 
 // ---- 5. failure paths must not crash the bridge ------------------------
 const badPy = await call('cad_studio_run', { code: 'raise RuntimeError("boom")\n__out = {"ok": True}' })
-ok('python error returns ok:false', badPy.ok === false, JSON.stringify(badPy).slice(0, 160))
+ok('python error returns ok:false', badPy.ok === false && badPy.code === 'kernel_failed', JSON.stringify(badPy).slice(0, 160))
 ok('python error carries stderr', typeof badPy.stderr === 'string' && badPy.stderr.includes('boom'))
 
 // ---- 4c. #46 item 46.3: the run allowlist is an allowlist ----------------
@@ -147,7 +147,7 @@ const noWall = await call('cad_studio_check', { code: 'scene = Part.makeBox(20, 
 ok('check: minWall is off by default', noWall.ok === true, JSON.stringify(noWall.problems))
 
 const badOpen = await call('cad_studio_open', { path: `${TMPROOT}/does-not-exist.step` })
-ok('missing file returns ok:false', badOpen.ok === false, JSON.stringify(badOpen).slice(0, 160))
+ok('missing file returns ok:false', badOpen.ok === false && badOpen.code === 'file_missing', JSON.stringify(badOpen).slice(0, 160))
 
 // env must still work after failures (bridge not wedged)
 const env2 = await call('cad_studio_env')
@@ -319,7 +319,7 @@ ok('no-scene carries hint', typeof noScene.hint === 'string' && noScene.hint.len
 // ---- 7f. unsupported file type + decoded FreeCAD errors -----------------
 {
   const bad = await call('cad_studio_open', { path: `${TMPROOT}/whatever.FCStd` })
-  ok('open rejects .FCStd before spawning', bad.ok === false && /unsupported file type: \.fcstd/i.test(String(bad.error)), JSON.stringify(bad).slice(0, 200))
+  ok('open rejects .FCStd before spawning', bad.ok === false && bad.code === 'unsupported' && /unsupported file type: \.fcstd/i.test(String(bad.error)), JSON.stringify(bad).slice(0, 200))
   ok('rejection carries supported-format hint', /step/.test(String(bad.hint)) && /stl/.test(String(bad.hint)), String(bad.hint).slice(0, 120))
 
   const junk = `${TMPROOT}/harness_unknown_ext.unknown`
@@ -2767,7 +2767,7 @@ endsolid t
     action: 'update', name: bad,
     script: 'import Part\nscene = Part.makeBox(10, 10, 10)\nboom = 1 - Part.Solid\n',
   })
-  ok('traceback: a script failure carries a traceback', broken.ok === false && /Traceback/.test(broken.traceback || ''), JSON.stringify(broken).slice(0, 240))
+  ok('traceback: a script failure carries a traceback', broken.ok === false && broken.code === 'kernel_failed' && /Traceback/.test(broken.traceback || ''), JSON.stringify(broken).slice(0, 240))
   ok('traceback: the line number points at the user script', broken.line === 3, `line=${broken.line}`)
   ok('traceback: source_line quotes the offending line', /Part\.Solid/.test(broken.source_line || ''), `src=${broken.source_line}`)
   ok('traceback: the document was rolled back', Math.round((await call('cad_studio_doc', { action: 'show', name: bad })).stats?.volume ?? 0) === 1000, 'rolled back')
@@ -3265,6 +3265,44 @@ for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [di
   ok('every tool declares its output schema', noOut.length === 0, noOut.join(' '))
 }
 
+// ---- 8q. failure-code contract (0.47.0) ----
+// Every refusal must be {ok:false, code, error}: a model branches on `code`
+// instead of matching Chinese text. The vocabulary is closed; the wrapper
+// refuses any ok:false result that leaves the list. The first ctx has been
+// disposed by now, so register a fresh one and call through its own map.
+{
+  const local = new Map()
+  const c = { logger: ctx.logger, effect: (fn) => fn(), get: () => undefined, webServer: { register: () => () => {} },
+    tools: { register: (d) => { local.set(d.name, d); return () => {} } } }
+  apply(c, { modelsDir: join(TMPROOT, 'schema-models') })
+  const callL = async (name, args) => {
+    const def = local.get('cad_studio_' + name)
+    if (!def) throw new Error('tool not registered: ' + name)
+    return await def.execute(args ?? {}, undefined)
+  }
+  const cases = [
+    ['folder: unknown action', await callL('folder', { action: 'bogus' }), 'bad-input'],
+    ['folder: rename a missing folder', await callL('folder', { action: 'rename', path: 'no-such-folder', to: 'x' }), 'missing'],
+    ['measure: no source at all', await callL('measure', {}), 'bad-input'],
+    ['measure: source and code together', await callL('measure', { source: `${TMPROOT}/a.step`, code: 'x = 1' }), 'bad-input'],
+    ['open: missing .step', await callL('open', { path: `${TMPROOT}/nope.step` }), 'file_missing'],
+    ['open: unsupported extension', await callL('open', { path: `${TMPROOT}/nope.fcstd` }), 'unsupported'],
+    ['export: missing source file', await callL('export', { source: `${TMPROOT}/nope.step`, target: `${TMPROOT}/nope-out.step` }), 'file_missing'],
+    ['doc: unknown action', await callL('doc', { action: 'bogus', name: 'no-such' }), 'bad-input'],
+    ['sheet: unknown model', await callL('sheet', { model: 'no-such-model-xyz', target: `${TMPROOT}/nope-out.svg` }), 'missing'],
+    ['build: unknown feature kind', await callL('build', { ops: [{ kind: 'bogus' }], title: 'bad-kind' }), 'bad-input'],
+    ['scene: unknown action', await callL('scene', { action: 'bogus' }), 'bad-input'],
+    ['scene: get missing id', await callL('scene', { action: 'get', id: 'scene-999999' }), 'missing'],
+  ]
+  for (const [label, out, want] of cases) {
+    ok(`${label} → ${want}`, out?.ok === false && out?.code === want && typeof out?.error === 'string' && out.error.length > 0, `${out?.code} ${String(out?.error).slice(0, 80)}`)
+  }
+  // context-dependent sources keep their own codes
+  const asmMissing = await callL('measure', { assembly: 'no-such-asm' })
+  ok('measure: unknown assembly → assembly_not_found', asmMissing.ok === false && asmMissing.code === 'assembly_not_found', JSON.stringify(asmMissing).slice(0, 120))
+  const twoSources = await callL('sheet', { source: `${TMPROOT}/a.step`, model: 'm', target: `${TMPROOT}/nope-out.svg` })
+  ok('sheet: source and model together → bad-input', twoSources.ok === false && twoSources.code === 'bad-input', JSON.stringify(twoSources).slice(0, 120))
+}
 
 // #57 resident-worker lifecycle: timeout kills the kernel with a clear error and
 // does not re-run the hung job, a crash falls back and is reported, and the next

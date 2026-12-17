@@ -401,6 +401,55 @@ const SUPPORTED_FILE_EXTS = ['step', 'stp', 'iges', 'igs', 'brep', 'stl']
 
 const SUPPORTED_HINT = `支持的格式：${SUPPORTED_FILE_EXTS.map((e) => `.${e}`).join(' / ')}`
 
+// ---- Tool contract --------------------------------------------------------
+// Every tool reports failure the same way: { ok:false, code, error, hint? }.
+// `code` is stable for prompts and tests; `error` is the sentence for the
+// model. Tools return this envelope or throw ToolFailure; the tool() wrapper
+// turns anything else into `internal` so a crash never looks like a
+// validation error.
+const TOOL_FAIL_CODES = new Set([
+  'bad-input', 'missing', 'conflict', 'file_missing', 'kernel_failed', 'unsupported',
+  'unavailable', 'no_browser', 'scene_model', 'assembly_not_found', 'assembly_incomplete', 'internal',
+])
+class ToolFailure extends Error {
+  constructor(code, message, hint) { super(message); this.code = code; this.hint = hint }
+}
+const fail = (code, error, hint) => {
+  if (!TOOL_FAIL_CODES.has(code)) throw new Error(`unknown tool failure code: ${code}`)
+  return { ok: false, code, error, ...(hint ? { hint } : {}) }
+}
+const refuse = (code, message, hint) => { throw new ToolFailure(code, message, hint) }
+const codeOf = (error, fallback = 'internal') => (error && TOOL_FAIL_CODES.has(error.code) ? error.code : fallback)
+const failOf = (error) => {
+  const code = codeOf(error)
+  const message = error && error.message !== undefined ? String(error.message) : String(error)
+  return fail(code, message, error && error.hint)
+}
+
+// Shared parameter definitions: one object, spread into every tool that takes
+// that option, so the same key cannot drift between tools.
+const GEOM_SOURCE_PROPS = {
+  assembly: { type: 'string', description: 'An assembly id (asm-3) or its unique title: instances use the solved joint/mate pose.' },
+  source: { type: 'string', description: 'Existing model file (STEP/IGES/BREP/STL).' },
+  code: { type: 'string', description: 'FreeCAD Python that produces the geometry; bind `scene` or `export_shapes`.' },
+  model: { type: 'string', description: 'A saved model document (name or title), an assembly name, or a one-shot build scene keyed model:<name>.' },
+}
+const SHEET_OPTION_PROPS = {
+  size: { type: 'string', description: 'Sheet size: A4, A3 or A2 (landscape). Default A3.' },
+  projection: { type: 'string', description: 'first (GB/ISO, default) or third (ASME).' },
+  views: { type: 'array', items: { type: 'string' }, description: 'Subset of ["front","top","right"]. Default all three.' },
+  scale: { type: 'number', description: 'Drawing scale factor, e.g. 0.5 for 1:2. Omit to fit the sheet.' },
+  title: { type: 'string', description: 'Part name for the title block. Defaults to the model/assembly name or the source file name.' },
+  number: { type: 'string', description: 'Drawing number for the title block.' },
+  material: { type: 'string', description: 'Material text for the title block.' },
+  frame: { type: 'boolean', description: 'Draw the sheet frame and title block (default true). false = a plain three-view drawing with no frame/title block.' },
+  dims: { type: 'boolean', description: 'Draw overall dimension lines (default: true when frame is on, off when frame is off).' },
+  dxf: { type: 'boolean', description: 'Also write a sidecar .dxf next to the SVG.' },
+  bom: { type: 'boolean', description: 'For an assembly: draw the BOM table (序号/名称/数量/材料) and numbered balloons on the views. Default true.' },
+  materials: { type: 'object', description: 'Part name -> material text for the BOM table, e.g. {"安装板":"6061-T6"}. Unknown parts show "-".' },
+  holes: { type: 'boolean', description: 'For a single part: detect through holes (cylindrical faces along the view axis), draw centre-line crosshairs and one callout (e.g. 4xØ6 通孔). Default true.' },
+}
+
 /**
  * freecadcmd wraps any Python exception as
  *   Exception while processing file: /tmp/.../job.py [<exception message>]
@@ -1756,7 +1805,7 @@ class FreeCadBridge {
   async removeScene(id, opts = {}) {
     const key = String(id ?? '')
     const row = this.history.find((h) => h.id === key)
-    if (!row) throw new Error(`没有这个场景：${key}（可用 ${this.history.map((h) => h.id).join(', ') || '（无）'}）`)
+    if (!row) throw new ToolFailure('missing', `没有这个场景：${key}（可用 ${this.history.map((h) => h.id).join(', ') || '（无）'}）`)
     const snapshot = JSON.parse(JSON.stringify(row))
     this.droppedScenes.add(key)
     let bytes = null
@@ -1798,9 +1847,9 @@ class FreeCadBridge {
   async renameScene(id, title, opts = {}) {
     const key = String(id ?? '')
     const row = this.history.find((h) => h.id === key)
-    if (!row) throw new Error(`没有这个场景：${key}`)
+    if (!row) throw new ToolFailure('missing', `没有这个场景：${key}`)
     const name = String(title ?? '').trim()
-    if (!name) throw new Error('新名字不能为空')
+    if (!name) throw new ToolFailure('bad-input', '新名字不能为空')
     const old = row.title
     if (opts.journal !== false && old !== name) {
       this.journal({
@@ -2448,7 +2497,7 @@ class FreeCadBridge {
   async run(code, { title, publishHint = true, publish = true, meta = null, docKey = '', sceneId = '', source = null } = {}) {
     const bin = this.refresh()
     if (!bin) {
-      return { ok: false, error: process.platform === 'win32'
+      return { ok: false, code: 'unavailable', error: process.platform === 'win32'
         ? '没有找到 freecadcmd.exe；在插件配置里设置 freecadPath（通常在 C:\\Program Files\\FreeCAD 0.20\\bin\\freecadcmd.exe）'
         : 'freecadcmd not found; set freecadPath in the plugin config' }
     }
@@ -2503,7 +2552,7 @@ print("${BEGIN}" + __json.dumps(_safe(_payload)) + "${END}", flush=True)\n`
       if (marker < 0) {
         const rawErr = result.err.slice(-4000)
         const message = freecadException(rawErr)
-        const failure = { ok: false, stderr: rawErr.trim(), stdout: result.out.slice(-4000), exitCode: result.rc }
+        const failure = { ok: false, code: 'kernel_failed', stderr: rawErr.trim(), stdout: result.out.slice(-4000), exitCode: result.rc }
         if (result.timedOut) {
           // We killed it; whatever the dying kernel printed to stderr is noise.
           failure.timedOut = true
@@ -2538,8 +2587,9 @@ print("${BEGIN}" + __json.dumps(_safe(_payload)) + "${END}", flush=True)\n`
             if (hint) value.hint = hint
           }
         }
+        if (value && typeof value === 'object' && value.ok === false && !value.code) value.code = 'kernel_failed'
       } catch (error) {
-        return { ok: false, error: `helper returned non-JSON: ${String(error?.message ?? error)}`, raw: payload.slice(0, 500) }
+        return { ok: false, code: 'kernel_failed', error: `helper returned non-JSON: ${String(error?.message ?? error)}`, raw: payload.slice(0, 500) }
       }
       if (value?.scene && publish !== false) {
         // A shape bound to `scene = box` arrives with the variable name as the
@@ -2727,10 +2777,12 @@ export function apply(ctx, config) {
     if (!SUPPORTED_FILE_EXTS.includes(ext)) {
       return {
         ok: false,
+        code: 'unsupported',
         error: ext ? `unsupported file type: .${ext}` : 'unsupported file type: (no extension)',
         hint: `cad_studio_open 只读 ${SUPPORTED_FILE_EXTS.map((e) => `.${e}`).join(' / ')}；换一个格式，或先用 FreeCAD 转出 STEP。`,
       }
     }
+    if (!existsSync(path)) return { ok: false, code: 'file_missing', error: `没有这个文件：${path}` }
     // FreeCAD 0.20's Part.read handles BREP/IGES/STEP but NOT STL — mesh formats
     // go through the Mesh module. Mixing them up is exactly what produced
     // "Unknown extension" on a .stl click.
@@ -2815,7 +2867,13 @@ __out = {
       bridge.running = (bridge.running || 0) + 1
       bridge.runningSession = session
       try {
-        return await definition.execute(args, exec)
+        const out = await definition.execute(args, exec)
+        if (out && typeof out === 'object' && out.ok === false && !TOOL_FAIL_CODES.has(out.code)) {
+          return { ...out, code: 'internal' }
+        }
+        return out
+      } catch (error) {
+        return failOf(error)
       } finally {
         bridge.running = Math.max(0, (bridge.running || 1) - 1)
         if (!bridge.running) bridge.runningSession = ''
@@ -2891,14 +2949,14 @@ __out = {
       if (kind === 'show') {
         const key = String(doc ?? '').trim()
         const hit = loaded.find((d) => d.id === key || d.title === key)
-        if (!hit) return { ok: false, error: `没有这个文档：${key}（可用 ${loaded.map((d) => d.title || d.id).join(', ') || '（无）'}）` }
+        if (!hit) return { ok: false, code: 'missing', error: `没有这个文档：${key}（可用 ${loaded.map((d) => d.title || d.id).join(', ') || '（无）'}）` }
         const ops = Array.isArray(hit.entry?.ops) ? hit.entry.ops : []
         // Newest bodies first: booleans target them by id, so this is the order
         // in which a replayer would resolve them.
         const tail = ops.slice(-12).map((op) => ({ kind: op.kind, bodyId: op.bodyId ?? op.target ?? '', name: op.name ?? '', prim: op.prim ?? '' }))
         return { ok: true, id: hit.id, title: hit.title, version: hit.entry?.version ?? null, ops: ops.length, kinds: hit.kinds, bodies: hit.entry?.bodyNames ?? [], tail }
       }
-      return { ok: false, error: `不支持的 action：${kind}（list / show）` }
+      return { ok: false, code: 'bad-input', error: `不支持的 action：${kind}（list / show）` }
     },
   })
 
@@ -2911,6 +2969,7 @@ __out = {
         scope: { type: 'string', enum: ['auto', 'assembly', 'scene', 'doc'], description: 'default auto' },
         model: { type: 'string', description: 'document name, for doc scope' },
       },
+      additionalProperties: false,
     },
     output: { schema: { type: 'object' }, render: (args, value) => [{ type: 'text', text: renderUndo(value) }] },
     async execute(args, exec) {
@@ -2918,14 +2977,14 @@ __out = {
       const kind = scope === 'auto' ? undefined : scope
       const undone = await bridge.undoSession(kind)
       if (undone) return defined({ ok: true, scope: undone.kind, undone: undone.label, assembly: undone.assembly, scene: undone.scene, model: undone.model, remaining: bridge.sessionUndo.length, redo: bridge.sessionRedo.length })
-      if (scope !== 'doc') return { ok: false, error: scope === 'assembly' ? '装配层没有可撤销的操作' : scope === 'scene' ? '场景列表没有可撤销的操作' : '没有可撤销的操作' }
+      if (scope !== 'doc') return { ok: false, code: 'conflict', error: scope === 'assembly' ? '装配层没有可撤销的操作' : scope === 'scene' ? '场景列表没有可撤销的操作' : '没有可撤销的操作' }
       const target = typeof args.model === 'string' && args.model ? args.model : ''
-      if (!target) return { ok: false, error: '文档撤销需要 model 名称（可用 cad_studio_doc list 查看）' }
+      if (!target) return { ok: false, code: 'bad-input', error: '文档撤销需要 model 名称（可用 cad_studio_doc list 查看）' }
       try {
         const out = await runFeatureAction({ model: target, action: 'undo' }, modelsDirFor(exec))
         return { ok: out?.ok !== false, scope: 'doc', model: target, undone: 'doc', ...out }
       } catch (error) {
-        return { ok: false, error: `文档撤销失败：${String(error?.message ?? error)}（脚本模型请用 cad_studio_doc revert）` }
+        return { ok: false, code: 'kernel_failed', error: `文档撤销失败：${String(error?.message ?? error)}（脚本模型请用 cad_studio_doc revert）` }
       }
     },
   })
@@ -2939,6 +2998,7 @@ __out = {
         scope: { type: 'string', enum: ['auto', 'assembly', 'scene', 'doc'], description: 'default auto' },
         model: { type: 'string', description: 'document name, for doc scope' },
       },
+      additionalProperties: false,
     },
     output: { schema: { type: 'object' }, render: (args, value) => [{ type: 'text', text: renderUndo(value) }] },
     async execute(args, exec) {
@@ -2946,21 +3006,21 @@ __out = {
       const kindR = scope === 'auto' ? undefined : scope
       const redone = await bridge.redoSession(kindR)
       if (redone) return defined({ ok: true, scope: redone.kind, redone: redone.label, assembly: redone.assembly, scene: redone.scene, model: redone.model, remaining: bridge.sessionRedo.length, undo: bridge.sessionUndo.length })
-      if (scope !== 'doc') return { ok: false, error: scope === 'assembly' ? '装配层没有可重做的操作' : '没有可重做的操作' }
+      if (scope !== 'doc') return { ok: false, code: 'conflict', error: scope === 'assembly' ? '装配层没有可重做的操作' : '没有可重做的操作' }
       const target = typeof args.model === 'string' && args.model ? args.model : ''
-      if (!target) return { ok: false, error: '文档重做需要 model 名称' }
+      if (!target) return { ok: false, code: 'bad-input', error: '文档重做需要 model 名称' }
       try {
         const out = await runFeatureAction({ model: target, action: 'redo' }, modelsDirFor(exec))
         return { ok: out?.ok !== false, scope: 'doc', model: target, redone: 'doc', ...out }
       } catch (error) {
-        return { ok: false, error: `文档重做失败：${String(error?.message ?? error)}（脚本模型请用 cad_studio_doc revert）` }
+        return { ok: false, code: 'kernel_failed', error: `文档重做失败：${String(error?.message ?? error)}（脚本模型请用 cad_studio_doc revert）` }
       }
     },
   })
 
   tool({
     name: 'cad_studio_scene',
-    description: 'Maintain the model list the panel shows (the persisted scene history): action=list / delete / rename. Use delete to clear probe scenes that a measurement run left behind, and rename when a scene title is a file path or a part id.',
+    description: 'Maintain the model list the panel shows (the persisted scene history): action=list / get / delete / rename / prune. Use delete to clear probe scenes that a measurement run left behind, and rename when a scene title is a file path or a part id.',
     parameters: {
       type: 'object',
       properties: {
@@ -3019,7 +3079,7 @@ __out = {
         return { ok: true, removed, scenes: bridge.history.length, latest: bridge.latest ? bridge.latest.id : '' }
       }
       if (kind === 'rename') return bridge.renameScene(id, title)
-      return { ok: false, error: `不支持的 action：${kind}（list / delete / rename）` }
+      return { ok: false, code: 'bad-input', error: `不支持的 action：${kind}（list / delete / rename）` }
     },
   })
 
@@ -3161,10 +3221,10 @@ __out["files"] = _checks
         }
       }
       if (importFind.length) {
-        return { ok: false, error: `run 只允许这些模块：${[...RUN_IMPORTS].join(', ')}。被拒：${[...new Set(importFind)].join(', ')}（FreeCAD 写文件用 Part.export / Import.export；要跑 shell 请用 bash）` }
+        return { ok: false, code: 'bad-input', error: `run 只允许这些模块：${[...RUN_IMPORTS].join(', ')}。被拒：${[...new Set(importFind)].join(', ')}（FreeCAD 写文件用 Part.export / Import.export；要跑 shell 请用 bash）` }
       }
       if (/__import__\s*\(|importlib/.test(args.code)) {
-        return { ok: false, error: 'run 不允许 __import__/importlib 动态导入：白名单只对 import 语句生效，动态导入会绕过它' }
+        return { ok: false, code: 'bad-input', error: 'run 不允许 __import__/importlib 动态导入：白名单只对 import 语句生效，动态导入会绕过它' }
       }
       const out = await bridge.run(`${PRELUDE}\n${args.code}\n${guard}`, {
         title: args.title,
@@ -3236,7 +3296,7 @@ if not _shapes:
   // those numbers into `code` gets a silently wrong compound (issue #6).
   const assemblyShapes = (record) => {
     if (!record.spec) {
-      return { error: `${record.id} 没有记录来源文件（0.24 之前建的装配）；用 cad_studio_deps {action:'rebuild', assembly:'${record.id}', parts:[{name,path},…]} 补记一次` }
+      return { error: `${record.id} 没有记录来源文件（0.24 之前建的装配）；用 cad_studio_deps {action:'rebuild', assembly:'${record.id}', parts:[{name,path},…]} 补记一次`, code: 'assembly_incomplete' }
     }
     const byName = new Map(record.spec.parts.map((part) => [part.name, part]))
     const items = assembleScene(record).instances.map((inst) => {
@@ -3256,6 +3316,9 @@ if not _shapes:
   // `model=` may name a document or an assembly, and `assembly=` names the
   // latter explicitly. Both resolve to a python prelude that binds `_shapes`.
   const srcFrom = async ({ source, code, model, assembly }) => {
+    const provided = [source, code, model, assembly].filter((v) => (typeof v === 'string' ? v.trim() !== '' : v != null && v !== ''))
+    if (provided.length > 1) return { error: '只能给一个几何来源（source / model / assembly / code 四选一）', code: 'bad-input' }
+    if (typeof source === 'string' && source.trim() && !existsSync(source)) return { error: `没有这个文件：${source}`, code: 'file_missing' }
     const explicit = String(assembly ?? '').trim()
     const looksLikeAssembly = typeof model === 'string' && /^asm-\d+$/i.test(model.trim())
     if (explicit || looksLikeAssembly) {
@@ -3315,7 +3378,7 @@ for _n in ("scene", "_shape", "shape", "result"):
         }
         return { error: `「${model}」是 cad_studio_build 生成的场景模型（${row.id}），没有留下可重放的参数；用 source= 指向它导出的文件，或改用 cad_studio_doc 建可编辑的文档模型`, code: 'scene_model' }
       }
-      return null
+      return { error: `没有这个模型、装配或场景模型：${model}（用 cad_studio_doc list 看文档，cad_studio_scene list 看场景，cad_studio_deps list 看装配）`, code: 'missing' }
     }
     const py = shapesFrom({ source, code })
     return py ? { py } : null
@@ -3323,7 +3386,7 @@ for _n in ("scene", "_shape", "shape", "result"):
 
   // Machine-readable failure: the message is for the model, `code` is for the
   // prompt/tests (issue #42 asked for doc_not_found/scene_model/file_missing…).
-  const failFrom = (srcInfo) => ({ ok: false, error: srcInfo.error, ...(srcInfo.code ? { code: srcInfo.code } : {}) })
+  const failFrom = (srcInfo) => fail(srcInfo.code ?? 'kernel_failed', srcInfo.error)
 
   const writeShapeFile = (target, src, opts = {}) => {
     const minVolume = Number.isFinite(opts.minVolume) && opts.minVolume > 0 ? Number(opts.minVolume) : 0
@@ -3346,18 +3409,15 @@ for _n in ("scene", "_shape", "shape", "result"):
     parameters: {
       type: 'object',
       properties: {
-        assembly: { type: 'string', description: 'Assembly id (asm-3) or unique title: instances use the solved joint/mate pose.' },
+
+        ...GEOM_SOURCE_PROPS,
         target: { type: 'string', description: 'Absolute output path; the extension picks the format (.step/.stp/.brep/.iges/.igs/.stl).' },
-        source: { type: 'string', description: 'Existing model file to export (STEP/IGES/BREP/STL).' },
-        code: { type: 'string', description: 'FreeCAD Python that produces the geometry; bind `scene` or `export_shapes`.' },
-        model: { type: 'string', description: 'Export a saved model document by name (feature or script model) instead of a file or a script.' },
         minVolume: { type: 'number', description: 'Drop solids smaller than this (mm³). Use it to keep round wires and dust out of a print file; the return says how many were filtered.' },
         alsoStl: { type: 'boolean', description: 'Also write an STL next to the target (a light file for viewers that do not read STEP). Works for every input path, including model=; the return carries stl.{path,bytes,facets}, or warnings when the sidecar could not be written.' },
         check: { type: 'array', items: { type: 'string' }, description: 'Paths to read back after writing (e.g. the file you just exported): each gets {exists, bytes, solids, faces, shells, volume, valid}. A file that opens but is invalid is the failure this catches.' },
         unify: { type: 'boolean', description: 'Merge coplanar seams left by fuse/cut before writing (default true). A boolean chain can leave 174 faces where 64 is right; volume is identical either way, so only faces/bytes show it. Pass false to keep the raw topology.' },
       },
-              assembly: { type: 'string', description: 'An assembly id (asm-3) or its unique title: its instances are placed with the solved joint/mate pose, so export/drawing/measure see what the panel shows instead of a hand-copied compound.' },
-required: ['target'],
+      required: ['target'],
       additionalProperties: false,
     },
     output: {
@@ -3365,7 +3425,9 @@ required: ['target'],
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
     execute: async ({ target, source, code, model, assembly, minVolume, alsoStl, unify, check }) => {
-      if (!target || extOf(target) === '') return { ok: false, error: 'target must be an absolute path with an extension' }
+      if (!target || extOf(target) === '') return { ok: false, code: 'bad-input', error: 'target must be an absolute path with an extension' }
+      const givenSources = [source, code, model, assembly].filter((v) => typeof v === 'string' && v.trim() !== '')
+      if (givenSources.length > 1) return { ok: false, code: 'bad-input', error: '只能给一个几何来源（source / model / assembly / code 四选一）' }
       const docFile = typeof model === 'string' && model
         ? bridge.modelsCandidates().map((d) => join(d, `${model}.json`)).find((f) => existsSync(f))
         : ''
@@ -3378,10 +3440,10 @@ required: ['target'],
         return { ...exported, source: `model:${model}` }
       }
       const srcInfo = await srcFrom({ source, code, model, assembly })
-      if (!srcInfo) return { ok: false, error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
+      if (!srcInfo) return { ok: false, code: 'bad-input', error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
       if (srcInfo.error) return failFrom(srcInfo)
       const src = srcInfo.py
-      if (!src) return { ok: false, error: 'pass either source (a model file) or code (FreeCAD Python)' }
+      if (!src) return { ok: false, code: 'bad-input', error: 'pass either source (a model file) or code (FreeCAD Python)' }
       const out = await writeShapeFile(target, src, { minVolume, alsoStl, unify })
       // Keep the two numbers apart on purpose: `volume` is what was written,
       // `sourceVolume` is what the input held. Mixing them is how a batch export
@@ -3413,26 +3475,11 @@ required: ['target'],
     parameters: {
       type: 'object',
       properties: {
-        assembly: { type: 'string', description: 'Assembly id (asm-3) or unique title: instances use the solved joint/mate pose.' },
+
+        ...GEOM_SOURCE_PROPS,
+        ...SHEET_OPTION_PROPS,
         target: { type: 'string', description: 'Absolute .svg output path.' },
-        source: { type: 'string', description: 'Existing BRep model file (STEP/IGES/BREP).' },
-        code: { type: 'string', description: 'FreeCAD Python that binds `scene` or `export_shapes`.' },
-        model: { type: 'string', description: 'Draw a saved model document by name instead of a file or a script.' },
-        size: { type: 'string', description: 'Sheet size: A4, A3 or A2 (landscape). Default A3.' },
-        projection: { type: 'string', description: 'first (GB/ISO, default) or third (ASME).' },
-        views: { type: 'array', items: { type: 'string' }, description: 'Subset of ["front","top","right"]. Default all three.' },
-        scale: { type: 'number', description: 'Drawing scale factor, e.g. 0.5 for 1:2. Omit to fit the sheet.' },
-        title: { type: 'string', description: 'Part name for the title block.' },
-        number: { type: 'string', description: 'Drawing number for the title block.' },
-        material: { type: 'string', description: 'Material text for the title block.' },
-        frame: { type: 'boolean', description: 'Draw the sheet frame and title block (default true). false = a plain three-view drawing with no frame/title block (what cad_studio_drawing used to produce).' },
-        dims: { type: 'boolean', description: 'Draw overall dimension lines (default: true when frame is on, off when frame is off).' },
-        dxf: { type: 'boolean', description: 'Also write a sidecar .dxf next to the SVG.' },
-        bom: { type: 'boolean', description: 'For an assembly: draw the BOM table (序号/名称/数量/材料) and numbered balloons on the views. Default true.' },
-        materials: { type: 'object', description: 'Part name -> material text for the BOM table, e.g. {"安装板":"6061-T6"}. Unknown parts show "-".' },
-        holes: { type: 'boolean', description: 'For a single part: detect through holes (cylindrical faces along the view axis), draw centre-line crosshairs and one callout (e.g. 4xØ6 通孔). Default true.' },
       },
-        assembly: { type: 'string', description: 'An assembly id (asm-3) or its unique title: its instances are placed with the solved joint/mate pose, so the drawing matches what the panel shows.' },
       required: ['target'],
       additionalProperties: false,
     },
@@ -3441,9 +3488,9 @@ required: ['target'],
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
     execute: async ({ target, source, code, model, assembly, size, projection, views, scale, title, number, material, frame, dims, dxf, bom, materials, holes }) => {
-      if (!target || extOf(target) !== 'svg') return { ok: false, error: 'target must be a .svg path' }
+      if (!target || extOf(target) !== 'svg') return { ok: false, code: 'bad-input', error: 'target must be a .svg path' }
       const srcInfo = await srcFrom({ source, code, model, assembly })
-      if (!srcInfo) return { ok: false, error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
+      if (!srcInfo) return { ok: false, code: 'bad-input', error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
       if (srcInfo.error) return failFrom(srcInfo)
       const src = srcInfo.py
       const wanted = Array.isArray(views) && views.length ? views : ['front', 'top', 'right']
@@ -3502,10 +3549,8 @@ required: ['target'],
     parameters: {
       type: 'object',
       properties: {
-        assembly: { type: 'string', description: 'Assembly id (asm-3) or unique title: instances use the solved joint/mate pose.' },
-        source: { type: 'string', description: 'Existing model file (STEP/IGES/BREP/STL).' },
-        code: { type: 'string', description: 'FreeCAD Python that binds `scene` or `export_shapes`.' },
-        model: { type: 'string', description: 'Saved document name (measure the geometry without exporting a file first).' },
+
+        ...GEOM_SOURCE_PROPS,
         from: { type: 'array', items: { type: 'number' }, description: 'First point [x,y,z] for a distance measurement.' },
         to: { type: 'array', items: { type: 'number' }, description: 'Second point [x,y,z].' },
         density: { type: 'number', description: 'Material density in g/cm3 (e.g. 2.70 aluminium, 1.24 PLA, 7.85 steel) — adds mass in grams.' },
@@ -3517,9 +3562,9 @@ required: ['target'],
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
     execute: async ({ source, code, model, assembly, from, to, density }) => {
-      if (!source && !code && !model && !assembly) return { ok: false, error: 'pass source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
+      if (!source && !code && !model && !assembly) return { ok: false, code: 'bad-input', error: 'pass source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
       const srcInfo = await srcFrom({ source, code, model, assembly })
-      if (!srcInfo) return { ok: false, error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
+      if (!srcInfo) return { ok: false, code: 'bad-input', error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
       if (srcInfo.error) return failFrom(srcInfo)
       const src = srcInfo.py
       const pair = Array.isArray(from) && Array.isArray(to) && from.length === 3 && to.length === 3
@@ -3539,10 +3584,8 @@ required: ['target'],
     parameters: {
       type: 'object',
       properties: {
-        assembly: { type: 'string', description: 'Assembly id (asm-3) or unique title: instances use the solved joint/mate pose.' },
-        source: { type: 'string', description: 'Existing model file (STEP/IGES/BREP/STL).' },
-        code: { type: 'string', description: 'FreeCAD Python that binds `scene` or `export_shapes`.' },
-        model: { type: 'string', description: 'Saved document name (check the geometry without exporting a file first).' },
+
+        ...GEOM_SOURCE_PROPS,
         minVolume: { type: 'number', description: 'Flag solids below this volume in mm3 as suspicious (default 0.001).' },
         minWall: { type: 'number', description: 'Opt-in thin-wall check (mm): flag parallel planar faces closer than this (default 0 = off). A 0.4 mm wall prints as a gap, not a wall.' },
       },
@@ -3553,11 +3596,11 @@ required: ['target'],
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
     execute: async ({ source, code, model, assembly, minVolume, minWall }) => {
-      if (!source && !code && !model && !assembly) return { ok: false, error: 'pass source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
+      if (!source && !code && !model && !assembly) return { ok: false, code: 'bad-input', error: 'pass source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
       const floor = Number.isFinite(minVolume) ? Number(minVolume) : 0.001
       const wall = Number.isFinite(minWall) && Number(minWall) > 0 ? Number(minWall) : 0
       const srcInfo = await srcFrom({ source, code, model, assembly })
-      if (!srcInfo) return { ok: false, error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
+      if (!srcInfo) return { ok: false, code: 'bad-input', error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
       if (srcInfo.error) return failFrom(srcInfo)
       const src = srcInfo.py
       // Volume 0 with ShapeType "Solid" is a real failure mode on this kernel
@@ -3577,10 +3620,8 @@ required: ['target'],
     parameters: {
       type: 'object',
       properties: {
-        assembly: { type: 'string', description: 'Assembly id (asm-3) or unique title: instances use the solved joint/mate pose.' },
-        source: { type: 'string', description: 'Existing model file (STEP/IGES/BREP).' },
-        code: { type: 'string', description: 'FreeCAD Python that binds `scene` or `export_shapes`.' },
-        model: { type: 'string', description: 'Saved document name.' },
+
+        ...GEOM_SOURCE_PROPS,
         target: { type: 'string', description: 'Absolute path: .dxf (polylines) or .svg (outline).' },
         deflection: { type: 'number', description: 'Curve sampling for the outline, mm (default 0.25).' },
         holes: { type: 'boolean', description: 'Include inner wires (holes) as separate closed outlines (default true).' },
@@ -3592,11 +3633,11 @@ required: ['target'],
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
     execute: async ({ source, code, model, assembly, target, deflection = 0.25, holes = true }) => {
-      if (!source && !code && !model && !assembly) return { ok: false, error: 'pass source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
+      if (!source && !code && !model && !assembly) return { ok: false, code: 'bad-input', error: 'pass source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
       const absTarget = target ? String(target) : ''
-      if (absTarget && !(absTarget.startsWith('/') || /^[A-Za-z]:[\\/]/.test(absTarget))) return { ok: false, error: 'target must be an absolute path' }
+      if (absTarget && !(absTarget.startsWith('/') || /^[A-Za-z]:[\\/]/.test(absTarget))) return { ok: false, code: 'bad-input', error: 'target must be an absolute path' }
       const srcInfo = await srcFrom({ source, code, model, assembly })
-      if (!srcInfo) return { ok: false, error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
+      if (!srcInfo) return { ok: false, code: 'bad-input', error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
       if (srcInfo.error) return failFrom(srcInfo)
       const src = srcInfo.py
       const py = pyScript('unfold.py', src, [
@@ -3637,9 +3678,8 @@ required: ['target'],
     parameters: {
       type: 'object',
       properties: {
-        assembly: { type: 'string', description: 'Assembly id (asm-3) or unique title: instances use the solved joint/mate pose.' },
-        source: { type: 'string', description: 'Existing model file (STEP/IGES/BREP/STL).' },
-        code: { type: 'string', description: 'FreeCAD Python that binds `scene` or `export_shapes`.' },
+
+        ...GEOM_SOURCE_PROPS,
         target: { type: 'string', description: 'Write the STL here (absolute path).' },
         deflection: { type: 'number', description: 'Linear deflection in mm (smaller = finer, default 0.2).' },
         angular: { type: 'number', description: 'Angular deflection in radians (default 0.5).' },
@@ -3655,15 +3695,15 @@ required: ['target'],
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
     execute: async ({ source, code, model, assembly, target, deflection, angular, targetSize, fillHoles, repair, quiet }) => {
-      if (!source && !code && !model && !assembly) return { ok: false, error: 'pass source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
-      if (!target) return { ok: false, error: 'target 是必填的：STL 写到哪里' }
+      if (!source && !code && !model && !assembly) return { ok: false, code: 'bad-input', error: 'pass source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
+      if (!target) return { ok: false, code: 'bad-input', error: 'target 是必填的：STL 写到哪里' }
       const defl = Number.isFinite(deflection) ? Number(deflection) : 0.2
       const ang = Number.isFinite(angular) ? Number(angular) : 0.5
       const size = Number.isInteger(targetSize) && targetSize > 0 ? targetSize : 0
       const hole = Number.isFinite(fillHoles) ? Math.max(0, Math.round(Number(fillHoles))) : 0
       const doRepair = repair !== false
       const srcInfo = await srcFrom({ source, code, model, assembly })
-      if (!srcInfo) return { ok: false, error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
+      if (!srcInfo) return { ok: false, code: 'bad-input', error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
       if (srcInfo.error) return failFrom(srcInfo)
       const src = srcInfo.py
       // Meshing is a different pipeline from the BRep checks: a shape can be a
@@ -3771,26 +3811,13 @@ required: ['target'],
     parameters: {
       type: 'object',
       properties: {
+
+        ...GEOM_SOURCE_PROPS,
+        ...SHEET_OPTION_PROPS,
         svg: { type: 'string', description: 'An existing sheet/drawing SVG to rasterise. Omit to render a sheet from source/model/assembly first.' },
-        source: { type: 'string', description: 'With no svg: model file to draw (STEP/IGES/BREP/STL).' },
-        model: { type: 'string', description: 'With no svg: saved document (or assembly title) to draw.' },
-        assembly: { type: 'string', description: 'With no svg: assembly id (asm-3) or unique title, drawn with the solved joint pose.' },
         target: { type: 'string', description: 'Absolute .png output path. Default: next to the SVG.' },
         format: { type: 'string', description: 'png (default) or svg (just returns the SVG path).' },
         width: { type: 'number', description: 'Image width in px, default 1200 (cap 4000). Height follows the sheet aspect.' },
-        size: { type: 'string', description: 'When rendering a fresh sheet: A4 (default), A3 or A2.' },
-        title: { type: 'string', description: 'When rendering a fresh sheet: part name for the title block. Defaults to the model/assembly name or the source file name.' },
-        number: { type: 'string', description: 'When rendering a fresh sheet: drawing number for the title block.' },
-        material: { type: 'string', description: 'When rendering a fresh sheet: material text for the title block.' },
-        materials: { type: 'object', description: 'When rendering a fresh sheet: part name -> material text for the BOM table.' },
-        scale: { type: 'number', description: 'When rendering a fresh sheet: drawing scale factor; omitted fits the sheet.' },
-        projection: { type: 'string', description: 'When rendering a fresh sheet: first (default) or third angle.' },
-        views: { type: 'array', items: { type: 'string' }, description: 'When rendering a fresh sheet: subset of ["front","top","right"].' },
-        frame: { type: 'boolean', description: 'When rendering a fresh sheet: draw the frame and title block (default true).' },
-        dims: { type: 'boolean', description: 'When rendering a fresh sheet: draw overall dimensions.' },
-        bom: { type: 'boolean', description: 'When rendering a fresh sheet (assembly): draw the BOM table and balloons.' },
-        holes: { type: 'boolean', description: 'When rendering a fresh sheet (single part): detect and call out through holes.' },
-        dxf: { type: 'boolean', description: 'When rendering a fresh sheet: also write a sidecar .dxf.' },
       },
       additionalProperties: false,
     },
@@ -3798,12 +3825,15 @@ required: ['target'],
       schema: { type: 'object', properties: { ok: { type: 'boolean' }, image: { type: 'string' }, width: { type: 'number' }, height: { type: 'number' }, bytes: { type: 'number' }, published: { type: 'boolean' } } },
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
-    execute: async ({ svg, source, model, assembly, target, format, width, size, title, number, material, materials, scale, projection, views, frame, dims, bom, holes, dxf }) => {
+    execute: async ({ svg, source, code, model, assembly, target, format, width, size, title, number, material, materials, scale, projection, views, frame, dims, bom, holes, dxf }) => {
       const want = String(format ?? 'png').toLowerCase()
       let svgPath = typeof svg === 'string' && svg ? svg : null
       if (svgPath && !existsSync(svgPath)) return { ok: false, code: 'file_missing', error: `没有这张 SVG：${svgPath}` }
+      const altSources = [source, code, model, assembly].filter((v) => typeof v === 'string' && v.trim() !== '')
+      if (svgPath && altSources.length) return { ok: false, code: 'bad-input', error: '给 svg 就不要再给 source / code / model / assembly' }
+      if (altSources.length > 1) return { ok: false, code: 'bad-input', error: '只能给一个几何来源（source / code / model / assembly 四选一）' }
       if (!svgPath) {
-        if (!source && !model && !assembly) return { ok: false, code: 'file_missing', error: '给 svg，或者 source / model / assembly 三选一' }
+        if (!altSources.length) return { ok: false, code: 'bad-input', error: '给 svg，或者 source / code / model / assembly 四选一' }
         const tmp = join(tmpdir(), `cad-preview-${process.pid}-${Date.now()}.svg`)
         // The title must come from the thing being drawn, never from the temp
         // SVG's file name (issue #56 item 3: cad-preview-<pid>-<ts> ended up in
@@ -3832,7 +3862,7 @@ required: ['target'],
           } catch { sheetTitle = assembly || model || '' }
         }
         const sheet = await sheetToolDef.execute({
-          source, model, assembly, target: tmp, size: size ?? 'A4', title: sheetTitle,
+          source, code, model, assembly, target: tmp, size: size ?? 'A3', title: sheetTitle,
           number, material, materials, scale, projection, views, frame, dims, bom, holes, dxf,
         }, {})
         if (!sheet?.ok) return { ok: false, code: sheet?.code ?? 'kernel_failed', error: sheet?.error ?? 'sheet 出图失败' }
@@ -3851,12 +3881,10 @@ required: ['target'],
     parameters: {
       type: 'object',
       properties: {
-        assembly: { type: 'string', description: 'Assembly id (asm-3) or unique title: instances use the solved joint/mate pose.' },
-        source: { type: 'string', description: 'Existing model file (STEP/IGES/BREP/STL).' },
-        code: { type: 'string', description: 'FreeCAD Python that binds `scene` or `export_shapes`.' },
+
+        ...GEOM_SOURCE_PROPS,
         axis: { type: 'string', enum: ['X', 'Y', 'Z'], description: 'Plane normal axis (default Z).' },
         at: { type: 'number', description: 'Plane offset along that axis, mm (default 0).' },
-        model: { type: 'string', description: 'Saved document name.' },
         target: { type: 'string', description: 'Write an SVG outline here (absolute path).' },
       },
       additionalProperties: false,
@@ -3866,11 +3894,11 @@ required: ['target'],
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
     execute: async ({ source, code, model, assembly, axis = 'Z', at = 0, target }) => {
-      if (!source && !code && !model && !assembly) return { ok: false, error: 'pass source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
+      if (!source && !code && !model && !assembly) return { ok: false, code: 'bad-input', error: 'pass source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
       const absTarget = target ? String(target) : ''
-      if (absTarget && !(absTarget.startsWith('/') || /^[A-Za-z]:[\\/]/.test(absTarget))) return { ok: false, error: 'target must be an absolute path' }
+      if (absTarget && !(absTarget.startsWith('/') || /^[A-Za-z]:[\\/]/.test(absTarget))) return { ok: false, code: 'bad-input', error: 'target must be an absolute path' }
       const srcInfo = await srcFrom({ source, code, model, assembly })
-      if (!srcInfo) return { ok: false, error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
+      if (!srcInfo) return { ok: false, code: 'bad-input', error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
       if (srcInfo.error) return failFrom(srcInfo)
       const src = srcInfo.py
       const py = pyScript('section.py', src, [
@@ -3905,18 +3933,17 @@ required: ['target'],
         export: { type: 'string', description: 'Optional .step/.stp path to also write the result.' },
         sketches: { type: 'object', description: 'Sketches by name: {S1:{geometry:[{id,type,...}],constraints:[{id,type,...}]}}. A feature extrudes one with {kind:"extrude",sketch:"S1"}.' },
       },
-              assembly: { type: 'string', description: 'An assembly id (asm-3) or its unique title: its instances are placed with the solved joint/mate pose, so export/drawing/measure see what the panel shows instead of a hand-copied compound.' },
-required: ['ops'],
+      required: ['ops'],
       additionalProperties: false,
     },
     output: {
       schema: { type: 'object', properties: { ok: { type: 'boolean' }, sceneId: { type: 'string' }, volume: { type: 'number' }, features: { type: 'number' } } },
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
-    execute: async ({ ops, name, title, sketches, export: exportPath, assembly}) => {
-      if (!Array.isArray(ops) || !ops.length) return { ok: false, error: 'ops 不能为空：至少给一个图元' }
+    execute: async ({ ops, name, title, sketches, export: exportPath }) => {
+      if (!Array.isArray(ops) || !ops.length) return { ok: false, code: 'bad-input', error: 'ops 不能为空：至少给一个图元' }
       const unknown = ops.find((op) => !op || !FEATURE_KINDS.includes(op.kind))
-      if (unknown) return { ok: false, error: `不支持的特征：${unknown?.kind ?? '(空)'}（可用 ${FEATURE_KINDS.join(' / ')}）` }
+      if (unknown) return { ok: false, code: 'bad-input', error: `不支持的特征：${unknown?.kind ?? '(空)'}（可用 ${FEATURE_KINDS.join(' / ')}）` }
       const py = featuresScript(ops, exportPath, { sketches })
       // A named one-shot build behaves like a document scene: it is listed under
       // its name and the persisted pointer keeps its docKey, so the saved look
@@ -3961,7 +3988,7 @@ required: ['ops'],
           rows: changeRows(doc.changes.slice(-limit)),
         }
       } catch (error) {
-        return { ok: false, error: String(error?.message ?? error) }
+        return failOf(error)
       }
     },
   })
@@ -4034,7 +4061,7 @@ required: ['ops'],
       const wantsNew = String(assembly ?? '').trim().toLowerCase() === 'new'
       if (assembly && /^asm-\d+$/.test(String(assembly))) {
         try { reuse = await bridge.loadAssembly(String(assembly)) } catch {}
-        if (!reuse) return { ok: false, error: `没有这个装配：${assembly}` }
+        if (!reuse) return { ok: false, code: 'assembly_not_found', error: `没有这个装配：${assembly}` }
       } else if (!wantsNew && typeof assembly === 'string' && assembly.trim()) {
         // A title here used to always mint a new record: re-running a build to
         // refresh the geometry piled up asm-8/9/11 sharing one title, and the
@@ -4050,14 +4077,14 @@ required: ['ops'],
       const specInstances = reuse?.spec?.instances ?? null
       if ((!Array.isArray(parts) || !parts.length) && reuse) parts = specParts
       if ((!Array.isArray(instances) || !instances.length) && reuse) instances = specInstances
-      if (!Array.isArray(parts) || !parts.length) return { ok: false, error: 'parts must be a non-empty array（新建装配必须给 parts；原地重建可以省略）' }
-      if (!Array.isArray(instances) || !instances.length) return { ok: false, error: 'instances must be a non-empty array（新建装配必须给 instances；原地重建可以省略）' }
+      if (!Array.isArray(parts) || !parts.length) return { ok: false, code: 'bad-input', error: 'parts must be a non-empty array（新建装配必须给 parts；原地重建可以省略）' }
+      if (!Array.isArray(instances) || !instances.length) return { ok: false, code: 'bad-input', error: 'instances must be a non-empty array（新建装配必须给 instances；原地重建可以省略）' }
       // Only referenced parts are read and tessellated: an export set often
       // carries bodies no instance places, and pushing those into the scene
       // bloats the payload and mislabels the part count.
       const referenced = new Set(instances.map((i) => i.part))
       const missing = [...referenced].filter((name) => !parts.some((p) => p.name === name))
-      if (missing.length) return { ok: false, error: `instances reference unknown parts: ${missing.slice(0, 5).join(', ')}` }
+      if (missing.length) return { ok: false, code: 'bad-input', error: `instances reference unknown parts: ${missing.slice(0, 5).join(', ')}` }
       const used = parts.filter((p) => referenced.has(p.name))
       // What gets measured and what gets published must be the SAME pose. The
       // scene is the solved one (base placement + joints + mates + explode), so
@@ -4203,9 +4230,9 @@ required: ['ops'],
     if (key) {
       const byTitle = all.filter((a) => a.title === key)
       if (byTitle.length === 1) return byTitle[0]
-      throw new Error(`没有这个装配：${key}（可用 ${all.map((a) => a.id).join(', ') || '（无）'}）`)
+      throw new ToolFailure('assembly_not_found', `没有这个装配：${key}（可用 ${all.map((a) => a.id).join(', ') || '（无）'}）`)
     }
-    if (!all.length) throw new Error('还没有装配：先 cad_studio_assembly 建一个')
+    if (!all.length) throw new ToolFailure('assembly_not_found', '还没有装配：先 cad_studio_assembly 建一个')
     return all[all.length - 1]
   }
 
@@ -4263,15 +4290,15 @@ required: ['ops'],
   // its id, joints, mates and saved look. Shared by the tool and the panel route.
   const relinkPart = async ({ assembly, part, path }) => {
       let record
-      try { record = findAssembly(assembly) } catch (error) { return { ok: false, error: String(error?.message ?? error) } }
-      if (!record.spec) return { ok: false, error: `${record.id} 没有记录来源文件（不是用 cad_studio_assembly 建的）` }
+      try { record = findAssembly(assembly) } catch (error) { return failOf(error) }
+      if (!record.spec) return { ok: false, code: 'conflict', error: `${record.id} 没有记录来源文件（不是用 cad_studio_assembly 建的）` }
       const name = String(part ?? '').trim()
       const next = String(path ?? '').trim()
-      if (!name) return { ok: false, error: 'relink 需要 part（零件名）' }
-      if (!next) return { ok: false, error: 'relink 需要 path（新的文件路径）' }
+      if (!name) return { ok: false, code: 'bad-input', error: 'relink 需要 part（零件名）' }
+      if (!next) return { ok: false, code: 'bad-input', error: 'relink 需要 path（新的文件路径）' }
       const idx = record.spec.parts.findIndex((p) => p.name === name)
-      if (idx < 0) return { ok: false, error: `这个装配里没有零件：${name}（有 ${record.spec.parts.map((p) => p.name).join(', ')}）` }
-      if (!existsSync(next)) return { ok: false, error: `文件不存在：${next}` }
+      if (idx < 0) return { ok: false, code: 'missing', error: `这个装配里没有零件：${name}（有 ${record.spec.parts.map((p) => p.name).join(', ')}）` }
+      if (!existsSync(next)) return { ok: false, code: 'file_missing', error: `文件不存在：${next}` }
       const before = { ...record.spec.parts[idx] }
       const volumeBefore = sceneVolumeOf(record.sceneId)
       record.spec.parts[idx] = { ...before, path: next }
@@ -4279,12 +4306,12 @@ required: ['ops'],
       const out = await bridge.run(py, { title: record.title, docKey: `asm:${record.id}` })
       if (!out.ok || !out.sceneId) {
         record.spec.parts[idx] = before   // a bad file must not leave the model pointing at it
-        return { ok: false, error: out.error ?? '重新读取文件失败', stderr: out.stderr ?? '' }
+        return { ok: false, code: 'kernel_failed', error: out.error ?? '重新读取文件失败', stderr: out.stderr ?? '' }
       }
       const scene = bridge.scenes.get(out.sceneId)
       if (!scene) {
         record.spec.parts[idx] = before
-        return { ok: false, error: '重新读取后没有拿到场景' }
+        return { ok: false, code: 'kernel_failed', error: '重新读取后没有拿到场景' }
       }
       bridge.rebaseAssembly(record, { title: record.title, sceneId: out.sceneId, scene })
       const published = await bridge.republishAssembly(record)
@@ -4331,7 +4358,7 @@ required: ['ops'],
         const records = assembly
           ? [(() => { try { return findAssembly(assembly) } catch { return null } })()].filter(Boolean)
           : [...bridge.assemblies.values()]
-        if (!records.length) return { ok: false, error: assembly ? `没有这个装配：${assembly}` : '还没有装配' }
+        if (!records.length) return { ok: false, code: 'assembly_not_found', error: assembly ? `没有这个装配：${assembly}` : '还没有装配' }
         const models = records.map((r) => {
           const files = specRows(r)
           return {
@@ -4367,22 +4394,22 @@ required: ['ops'],
       }
       if (mode === 'rebuild') {
         let record
-        try { record = findAssembly(assembly) } catch (error) { return { ok: false, error: String(error?.message ?? error) } }
-        if (!Array.isArray(parts) || !parts.length) return { ok: false, error: 'rebuild 需要 parts:[{name,path}]（这个装配的源文件清单）' }
+        try { record = findAssembly(assembly) } catch (error) { return failOf(error) }
+        if (!Array.isArray(parts) || !parts.length) return { ok: false, code: 'bad-input', error: 'rebuild 需要 parts:[{name,path}]（这个装配的源文件清单）' }
         const spec = parts.map((raw) => {
           const name = String(raw?.name ?? '').trim()
           const file = String(raw?.path ?? '').trim()
-          if (!name) throw new Error('parts 里每一项都要有 name')
-          if (!file || !existsSync(file)) throw new Error(`零件 ${name} 的文件不存在：${file || '(空)'}`)
+          if (!name) throw new ToolFailure('bad-input', 'parts 里每一项都要有 name')
+          if (!file || !existsSync(file)) throw new ToolFailure('file_missing', `零件 ${name} 的文件不存在：${file || '(空)'}`)
           return { name, path: file, ...(raw.color !== undefined ? { color: raw.color } : {}) }
         })
         const placed = Array.isArray(instances) && instances.length ? instances : (record.spec?.instances ?? [])
         const volumeBefore = sceneVolumeOf(record.sceneId)
-        if (!placed.length) return { ok: false, error: 'rebuild 还需要 instances（或先有一次用 cad_studio_assembly 建的实例布局）' }
+        if (!placed.length) return { ok: false, code: 'bad-input', error: 'rebuild 还需要 instances（或先有一次用 cad_studio_assembly 建的实例布局）' }
         const out = await bridge.run(assemblyScript(spec, placed, '', false, false), { title: record.title, docKey: `asm:${record.id}` })
-        if (!out.ok || !out.sceneId) return { ok: false, error: out.error ?? '重新读取文件失败', stderr: out.stderr ?? '' }
+        if (!out.ok || !out.sceneId) return { ok: false, code: 'kernel_failed', error: out.error ?? '重新读取文件失败', stderr: out.stderr ?? '' }
         const scene = bridge.scenes.get(out.sceneId)
-        if (!scene) return { ok: false, error: '重新读取后没有拿到场景' }
+        if (!scene) return { ok: false, code: 'kernel_failed', error: '重新读取后没有拿到场景' }
         record.spec = { parts: spec, instances: placed }
         bridge.rebaseAssembly(record, { title: record.title, sceneId: out.sceneId, scene })
         const published = await bridge.republishAssembly(record)
@@ -4400,15 +4427,15 @@ required: ['ops'],
         }
       }
       if (mode === 'delete') {
-        if (!assembly) return { ok: false, error: 'delete 需要 assembly（asm-N 或标题）' }
+        if (!assembly) return { ok: false, code: 'bad-input', error: 'delete 需要 assembly（asm-N 或标题）' }
         let record
-        try { record = findAssembly(assembly) } catch (error) { return { ok: false, error: String(error?.message ?? error) } }
+        try { record = findAssembly(assembly) } catch (error) { return failOf(error) }
         const had = await bridge.forgetAssembly(record.id)
         return { ok: had, removed: record.id, title: record.title, note: '场景还在，需要的话用 cad_studio_scene {action:"delete"} 一起删。' }
       }
       if (mode === 'follow' || mode === 'unfollow') {
         let record
-        try { record = findAssembly(assembly) } catch (error) { return { ok: false, error: String(error?.message ?? error) } }
+        try { record = findAssembly(assembly) } catch (error) { return failOf(error) }
         record.follow = mode === 'follow'
         if (record.follow) bridge.watchAssembly(record)
         else bridge.unwatchAssembly(record.id)
@@ -4455,7 +4482,7 @@ required: ['ops'],
       try {
         record = findAssembly(assembly)
       } catch (error) {
-        return { ok: false, error: String(error?.message ?? error) }
+        return failOf(error)
       }
       const mode = action ?? 'set'
       if (mode === 'list') {
@@ -4472,7 +4499,7 @@ required: ['ops'],
         const before = record.joints.length
         const editRm = bridge.beginAssemblyEdit(record, 'joint remove')
         record.joints = record.joints.filter((j) => j.id !== joint)
-        if (record.joints.length === before) return { ok: false, error: `没有这个关节：${joint ?? '(未指定)'}` }
+        if (record.joints.length === before) return { ok: false, code: 'missing', error: `没有这个关节：${joint ?? '(未指定)'}` }
         const published = await bridge.republishAssembly(record)
         bridge.endAssemblyEdit(editRm, record)
         return { ok: true, assembly: record.id, removed: joint, sceneId: published.id, joints: record.joints.length }
@@ -4482,7 +4509,7 @@ required: ['ops'],
       try {
         stored = bridge.setJoint(record, { ...spec, id: joint ?? spec.id })
       } catch (error) {
-        return { ok: false, error: String(error?.message ?? error) }
+        return failOf(error)
       }
       const published = await bridge.republishAssembly(record)
       bridge.endAssemblyEdit(edit, record)
@@ -4518,13 +4545,13 @@ required: ['ops'],
       try {
         record = findAssembly(assembly)
       } catch (error) {
-        return { ok: false, error: String(error?.message ?? error) }
+        return failOf(error)
       }
-      if (!record.joints.length) return { ok: false, error: '这个装配还没有关节：先 cad_studio_joint set 建一个' }
+      if (!record.joints.length) return { ok: false, code: 'missing', error: '这个装配还没有关节：先 cad_studio_joint set 建一个' }
       const id = joint ?? record.joints[0].id
       const edit = bridge.beginAssemblyEdit(record, 'drive')
       const moved = bridge.driveJoint(record, id, value)
-      if (!moved) return { ok: false, error: `没有这个关节：${id}（现有 ${record.joints.map((j) => j.id).join(', ')}）` }
+      if (!moved) return { ok: false, code: 'missing', error: `没有这个关节：${id}（现有 ${record.joints.map((j) => j.id).join(', ')}）` }
       const published = await bridge.republishAssembly(record)
       bridge.endAssemblyEdit(edit, record)
       // The caller needs to know where the part ended up, not just the angle: a
@@ -4574,7 +4601,7 @@ required: ['ops'],
       try {
         record = findAssembly(assembly)
       } catch (error) {
-        return { ok: false, error: String(error?.message ?? error) }
+        return failOf(error)
       }
       const list = () => (record.mates ?? []).map((m) => ({ ...m, axis: m.axis.map(round6) }))
       const want = action ?? 'set'
@@ -4587,7 +4614,7 @@ required: ['ops'],
         const gone = bridge.removeMate(record, target)
         if (!gone) {
           const have = (record.mates ?? []).map((m) => m.id).join(', ') || '（没有）'
-          return { ok: false, error: `没有这个约束：${target}（现有 ${have}）` }
+          return { ok: false, code: 'missing', error: `没有这个约束：${target}（现有 ${have}）` }
         }
         const published = await bridge.republishAssembly(record)
         bridge.endAssemblyEdit(edit, record)
@@ -4597,7 +4624,7 @@ required: ['ops'],
       try {
         value = normalizeMate(record, { id, type, a, b, axis, offset, side })
       } catch (error) {
-        return { ok: false, error: String(error?.message ?? error) }
+        return failOf(error)
       }
       const edit = bridge.beginAssemblyEdit(record, `mate ${value.type} ${value.a}→${value.b}`)
       bridge.setMate(record, value)
@@ -4635,11 +4662,11 @@ required: ['ops'],
       try {
         record = findAssembly(assembly)
       } catch (error) {
-        return { ok: false, error: String(error?.message ?? error) }
+        return failOf(error)
       }
       const edit = bridge.beginAssemblyEdit(record, 'explode')
       const next = bridge.setExplode(record, factor ?? 1)
-      if (next === null) return { ok: false, error: 'factor 必须是数字' }
+      if (next === null) return { ok: false, code: 'bad-input', error: 'factor 必须是数字' }
       const published = await bridge.republishAssembly(record)
       bridge.endAssemblyEdit(edit, record)
       return { ok: true, assembly: record.id, sceneId: published.id, explode: round6(next), instances: published.stats.instances }
@@ -4658,7 +4685,7 @@ required: ['ops'],
   const checkName = (raw) => {
     const value = String(raw ?? '').trim()
     if (!MODEL_NAME.test(value)) {
-      throw new Error('模型名只能用中英文、数字、下划线或连字符（1–60 字）')
+      throw new ToolFailure('bad-input', '模型名只能用中英文、数字、下划线或连字符（1–60 字）')
     }
     return value
   }
@@ -4675,11 +4702,11 @@ required: ['ops'],
     const parts = String(raw).replace(/\\/g, '/').split('/').map((x) => x.trim()).filter(Boolean)
     if (!parts.length) return ''
     for (const seg of parts) {
-      if (seg === '.' || seg === '..') throw new Error('文件夹路径不能包含 . 或 ..')
-      if (seg.length > 40) throw new Error(`文件夹名太长（每段最多 40 字）：${seg}`)
+      if (seg === '.' || seg === '..') throw new ToolFailure('bad-input', '文件夹路径不能包含 . 或 ..')
+      if (seg.length > 40) throw new ToolFailure('bad-input', `文件夹名太长（每段最多 40 字）：${seg}`)
     }
     const path = parts.join('/')
-    if (path.length > 120) throw new Error('文件夹路径太长（最多 120 字）')
+    if (path.length > 120) throw new ToolFailure('bad-input', '文件夹路径太长（最多 120 字）')
     return path
   }
   const folderParents = (path) => {
@@ -4729,7 +4756,7 @@ required: ['ops'],
     try {
       text = await readFile(modelFile(key, dir), 'utf8')
     } catch {
-      throw new Error(`没有这个模型：${key}（可先 cad_studio_doc list 看看有哪些）`)
+      throw new ToolFailure('missing', `没有这个模型：${key}（可先 cad_studio_doc list 看看有哪些）`)
     }
     const doc = JSON.parse(text)
     doc.params = doc.params && typeof doc.params === 'object' ? doc.params : {}
@@ -4846,6 +4873,7 @@ required: ['ops'],
     const latest = guard.rows[guard.rows.length - 1]
     return {
       ok: false,
+      code: 'conflict',
       needsReview: true,
       model: doc.name,
       conflict: { rev: Number(doc.rev) || 0, rows: guard.rows },
@@ -4936,18 +4964,18 @@ required: ['ops'],
   const normalizeSketches = (raw, base = {}) => {
     const out = { ...(base && typeof base === 'object' ? base : {}) }
     if (raw === undefined) return out
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('sketches 必须是 {名字: {geometry:[…], constraints:[…]}}')
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new ToolFailure('bad-input', 'sketches 必须是 {名字: {geometry:[…], constraints:[…]}}')
     for (const [name, sk] of Object.entries(raw)) {
       if (sk === null) { delete out[name]; continue }
-      if (!sk || typeof sk !== 'object') throw new Error(`sketch ${name} 必须是对象`)
+      if (!sk || typeof sk !== 'object') throw new ToolFailure('bad-input', `sketch ${name} 必须是对象`)
       const geometry = Array.isArray(sk.geometry) ? sk.geometry : []
       const constraints = Array.isArray(sk.constraints) ? sk.constraints : []
-      if (!geometry.length) throw new Error(`sketch ${name} 的 geometry 不能为空`)
+      if (!geometry.length) throw new ToolFailure('bad-input', `sketch ${name} 的 geometry 不能为空`)
       for (const g of geometry) {
-        if (!g || typeof g.type !== 'string') throw new Error(`sketch ${name} 的 geometry 每项都要有 type（line/circle/arc）`)
+        if (!g || typeof g.type !== 'string') throw new ToolFailure('bad-input', `sketch ${name} 的 geometry 每项都要有 type（line/circle/arc）`)
       }
       for (const c of constraints) {
-        if (!c || typeof c.type !== 'string') throw new Error(`sketch ${name} 的 constraints 每项都要有 type`)
+        if (!c || typeof c.type !== 'string') throw new ToolFailure('bad-input', `sketch ${name} 的 constraints 每项都要有 type`)
       }
       out[name] = { geometry, constraints }
     }
@@ -4955,10 +4983,10 @@ required: ['ops'],
   }
 
   const normalizeFeature = (doc, raw) => {
-    if (!raw || typeof raw !== 'object') throw new Error('feature 必须是对象（至少给 kind）')
+    if (!raw || typeof raw !== 'object') throw new ToolFailure('bad-input', 'feature 必须是对象（至少给 kind）')
     const kind = String(raw.kind ?? '')
     if (!FEATURE_KINDS.includes(kind)) {
-      throw new Error(`不支持的特征：${kind || '(空)'}（可用 ${FEATURE_KINDS.join(' / ')}）`)
+      throw new ToolFailure('bad-input', `不支持的特征：${kind || '(空)'}（可用 ${FEATURE_KINDS.join(' / ')}）`)
     }
     const params = raw.params && typeof raw.params === 'object' ? { ...raw.params } : {}
     for (const [k, v] of Object.entries(raw)) if (!FEATURE_FIELDS.includes(k)) params[k] = v
@@ -4976,12 +5004,12 @@ required: ['ops'],
     const triple = (v) => Array.isArray(v) && v.length === 3 && v.every(num)
     const where = `特征 ${id}${label ? `（${label}）` : ''} ${kind}`
     const need = (cond, hint) => {
-      if (!cond) throw new Error(`${where}：${hint}`)
+      if (!cond) throw new ToolFailure('bad-input', `${where}：${hint}`)
     }
     const tool = (v) => v && typeof v === 'object' && ['box', 'cylinder', 'sphere', 'cone', 'torus', 'hole', 'extrude', 'revolve'].includes(String(v.kind))
     // Expressions are legal in the document, numbers at validation time.
     let probe = params
-    try { probe = resolveParams(params, doc.vars, where) } catch (error) { throw new Error(`${where}：${error.message}`) }
+    try { probe = resolveParams(params, doc.vars, where) } catch (error) { throw new ToolFailure('bad-input', `${where}：${error.message}`) }
     // `at` is either a point or an anchor on a face ({ref, offset}).
     if (probe.at && typeof params.at === 'object' && !Array.isArray(probe.at)) {
       need(probe.at.ref && typeof params.at.ref === 'object', 'at.ref 需要一个面选择器（如 {axis:"Z",mode:"aligned",dir:"+",type:"plane"}）')
@@ -5027,7 +5055,7 @@ required: ['ops'],
     } else if (kind === 'hole') {
       // The kernel subtracts a hole only inside {kind:"cut", with:{…}}; a bare
       // hole step used to be skipped without a word and the plate came out solid.
-      throw new Error(`${where}：hole 不能单独当一个特征，写成 {kind:"cut", with:{kind:"hole", at:[x,y,z], r:r 或 d:d, depth:d}}`)
+      throw new ToolFailure('bad-input', `${where}：hole 不能单独当一个特征，写成 {kind:"cut", with:{kind:"hole", at:[x,y,z], r:r 或 d:d, depth:d}}`)
     } else if (kind === 'fillet') need(pos(probe.r), '需要 r>0')
     else if (kind === 'chamfer') need(pos(probe.d), '需要 d>0')
     else if (kind === 'shell') need(pos(probe.t), '需要 t>0（壁厚）')
@@ -5329,7 +5357,7 @@ except Exception:
       } catch (err) {
         // Tool errors are data, not exceptions: the agent needs to read the
         // message and try something else, and a throw would also skip cleanup.
-        return { ok: false, error: String((err && err.message) || err) }
+        return failOf(err)
       }
     },
   })
@@ -5395,7 +5423,7 @@ except Exception:
         },
         redo: async () => {
           // Re-creating needs the emitter to publish again; let the caller do it.
-          throw new Error('重启后不能「重做创建」：请用 cad_studio_doc create 重新发布')
+          throw new ToolFailure('conflict', '重启后不能「重做创建」：请用 cad_studio_doc create 重新发布')
         },
       }
     }
@@ -5451,7 +5479,7 @@ except Exception:
     const action = String(args.action ?? 'list')
     const doc = await readModel(args.model, dir)
     if (doc.kind !== 'features') {
-      throw new Error(`${doc.name} 是脚本模型，没有特征列表（用 cad_studio_doc update 改 params，或新建 kind="features" 的模型）`)
+      throw new ToolFailure('bad-input', `${doc.name} 是脚本模型，没有特征列表（用 cad_studio_doc update 改 params，或新建 kind="features" 的模型）`)
     }
     if (action === 'list') {
       // The last rebuild stored the running volume per feature; list is a read,
@@ -5474,7 +5502,7 @@ except Exception:
       // rides into the BREP cache hash so geometry actually changes.
       const raw = args.sketch && typeof args.sketch === 'object' ? args.sketch : {}
       const name = String(raw.name ?? '')
-      if (!name) throw new Error('sketch 需要 name（要改的草图名）')
+      if (!name) throw new ToolFailure('bad-input', 'sketch 需要 name（要改的草图名）')
       const beforeSketches = JSON.parse(JSON.stringify(doc.sketches ?? {}))
       const beforeStats = doc.stats ? JSON.parse(JSON.stringify(doc.stats)) : null
       doc.sketches = normalizeSketches({ [name]: raw.remove ? null : (raw.def ?? raw) }, doc.sketches ?? {})
@@ -5485,7 +5513,7 @@ except Exception:
         doc.sketches = beforeSketches
         doc.stats = beforeStats
         await writeModel(doc, dir)
-        return { ok: false, evaluated: false, model: doc.name, action, error: String(error?.message ?? error), sketches: doc.sketches }
+        return { ok: false, code: codeOf(error, 'kernel_failed'), evaluated: false, model: doc.name, action, error: String(error?.message ?? error), sketches: doc.sketches }
       }
       doc.history = Array.isArray(doc.history) ? doc.history : []
       doc.history.push({ at: new Date().toISOString(), note: `sketch ${name}`, params: null, run: result.ok !== false })
@@ -5531,7 +5559,7 @@ except Exception:
       doc.features.push(normalizeFeature(doc, feature))
     } else if (action === 'update') {
       const at = findAt()
-      if (at < 0) throw new Error(`没有这个特征：${wanted || '(空)'}（现有 ${doc.features.map((f) => f.id).join(', ')}）`)
+      if (at < 0) throw new ToolFailure('missing', `没有这个特征：${wanted || '(空)'}（现有 ${doc.features.map((f) => f.id).join(', ')}）`)
       const current = doc.features[at]
       const merged = normalizeFeature(doc, {
         ...current,
@@ -5543,36 +5571,36 @@ except Exception:
       doc.features[at] = merged
     } else if (action === 'remove') {
       const at = findAt()
-      if (at < 0) throw new Error(`没有这个特征：${wanted || '(空)'}`)
+      if (at < 0) throw new ToolFailure('missing', `没有这个特征：${wanted || '(空)'}`)
       doc.features.splice(at, 1)
     } else if (action === 'move') {
       const at = findAt()
-      if (at < 0) throw new Error(`没有这个特征：${wanted || '(空)'}`)
+      if (at < 0) throw new ToolFailure('missing', `没有这个特征：${wanted || '(空)'}`)
       const [item] = doc.features.splice(at, 1)
       const to = Number.isFinite(Number(args.to)) ? Math.max(0, Math.min(doc.features.length, Math.round(Number(args.to)))) : doc.features.length
       doc.features.splice(to, 0, item)
     } else if (action === 'toggle' || action === 'suppress') {
       const at = findAt()
-      if (at < 0) throw new Error(`没有这个特征：${wanted || '(空)'}`)
+      if (at < 0) throw new ToolFailure('missing', `没有这个特征：${wanted || '(空)'}`)
       // Suppression is document state, not a delete: the feature keeps its
       // params and its place, and everything downstream reports as blocked.
       const want = feature.enabled !== undefined ? feature.enabled !== false : doc.features[at].enabled === false
       doc.features[at].enabled = want
     } else if (action === 'tip') {
       if (!wanted) doc.tip = null
-      else if (findAt() < 0) throw new Error(`没有这个特征：${wanted}`)
+      else if (findAt() < 0) throw new ToolFailure('missing', `没有这个特征：${wanted}`)
       else doc.tip = wanted
     } else if (action === 'undo' || action === 'redo') {
       const from = action === 'undo' ? doc.undo : doc.redo
       const to = action === 'undo' ? doc.redo : doc.undo
-      if (!from.length) throw new Error(action === 'undo' ? '没有可撤销的操作' : '没有可重做的操作')
+      if (!from.length) throw new ToolFailure('conflict', action === 'undo' ? '没有可撤销的操作' : '没有可重做的操作')
       const entry = from.pop()
       to.push(entry)
       restore(action === 'undo' ? entry.before : entry.after)
     } else {
-      throw new Error(`未知 action：${action}（可用 list / add / update / remove / move / toggle）`)
+      throw new ToolFailure('bad-input', `未知 action：${action}（可用 list / add / update / remove / move / toggle）`)
     }
-    if (!doc.features.length) throw new Error('特征列表不能为空：至少留一个图元')
+    if (!doc.features.length) throw new ToolFailure('conflict', '特征列表不能为空：至少留一个图元')
 
     const label = `${action} ${wanted || feature.kind || ''}`.trim()
     // What the edit did to the volume: captured before the rebuild overwrites
@@ -5667,18 +5695,18 @@ except Exception:
         }
         if (action === 'create') {
           const path = normalizeFolder(args?.path)
-          if (!path) throw new Error('create 需要 path（文件夹路径，例如 "鱼缸/背滤"）')
+          if (!path) throw new ToolFailure('bad-input', 'create 需要 path（文件夹路径，例如 "鱼缸/背滤"）')
           const next = await writeFolders(dir, [...(await readFolders(dir)), ...folderParents(path)])
           return { ok: true, created: path, folders: next }
         }
         if (action === 'rename') {
           const from = normalizeFolder(args?.path)
           const to = normalizeFolder(args?.to)
-          if (!from) throw new Error('rename 需要 path（要改的文件夹）')
-          if (!to) throw new Error('rename 需要 to（新的文件夹路径）')
+          if (!from) throw new ToolFailure('bad-input', 'rename 需要 path（要改的文件夹）')
+          if (!to) throw new ToolFailure('bad-input', 'rename 需要 to（新的文件夹路径）')
           const inv = await folderInventory(dir)
           if (!inv.folders.includes(from) && !inv.docs.some((d) => d.folder === from || d.folder.startsWith(`${from}/`))) {
-            throw new Error(`没有这个文件夹：${from}`)
+            throw new ToolFailure('missing', `没有这个文件夹：${from}`)
           }
           let moved = 0
           for (const row of inv.docs) {
@@ -5696,19 +5724,19 @@ except Exception:
         }
         if (action === 'delete') {
           const path = normalizeFolder(args?.path)
-          if (!path) throw new Error('delete 需要 path（要删的文件夹）')
+          if (!path) throw new ToolFailure('bad-input', 'delete 需要 path（要删的文件夹）')
           const inv = await folderInventory(dir)
           const inside = inv.docs.filter((d) => d.folder === path || d.folder.startsWith(`${path}/`))
           if (inside.length) {
-            throw new Error(`文件夹「${path}」里还有 ${inside.length} 个模型（${inside.slice(0, 5).map((d) => d.name).join('、')}${inside.length > 5 ? '…' : ''}），先移出去再删`)
+            throw new ToolFailure('conflict', `文件夹「${path}」里还有 ${inside.length} 个模型（${inside.slice(0, 5).map((d) => d.name).join('、')}${inside.length > 5 ? '…' : ''}），先移出去再删`)
           }
           const next = await writeFolders(dir, (await readFolders(dir)).filter((f) => f !== path && !f.startsWith(`${path}/`)))
           return { ok: true, deleted: path, folders: next }
         }
-        throw new Error(`不认识的 action：${action}（list / create / rename / delete）`)
+        throw new ToolFailure('bad-input', `不认识的 action：${action}（list / create / rename / delete）`)
 
     } catch (err) {
-      return { ok: false, error: String((err && err.message) || err) }
+      return failOf(err)
     }
   }
 
@@ -5734,7 +5762,7 @@ except Exception:
         const dir = modelsDirFor(exec)
         return await folderAction(args, dir)
       } catch (err) {
-        return { ok: false, error: String((err && err.message) || err) }
+        return failOf(err)
       }
     },
   })
@@ -5770,7 +5798,7 @@ except Exception:
       try {
         return await runFeatureAction(args, modelsDirFor(exec))
       } catch (err) {
-        return { ok: false, error: String((err && err.message) || err) }
+        return failOf(err)
       }
     },
   })
@@ -5804,7 +5832,7 @@ for _n in ("scene", "_shape", "shape", "result"):
   }
 
   async function exportModelStep(doc, target, opts = {}) {
-    if (typeof target !== 'string' || !target) throw new Error('export 需要目标路径，例如 /path/model.step')
+    if (typeof target !== 'string' || !target) throw new ToolFailure('bad-input', 'export 需要目标路径，例如 /path/model.step')
     await mkdir(dirname(target), { recursive: true })
     const head = doc.kind === 'features'
       ? featuresScript(featureOps(doc), target, { sketches: doc.sketches })
@@ -5965,12 +5993,12 @@ __out = {"ok": True, "exported": ${targetJson}, "volume": round(scene.Volume, 3)
         const wantFeatures = args.kind === 'features' || Array.isArray(args.features)
         const fromPath = typeof args.from === 'string' && args.from.trim() ? resolve(args.from) : ''
         if (!wantFeatures && !fromPath && (typeof args.script !== 'string' || !args.script.trim())) {
-          throw new Error('create 需要 script（FreeCAD Python，读 P、写 scene）、from（导入 STEP/IGES/BREP），或用 kind="features" 建特征列表模型')
+          throw new ToolFailure('bad-input', 'create 需要 script（FreeCAD Python，读 P、写 scene）、from（导入 STEP/IGES/BREP），或用 kind="features" 建特征列表模型')
         }
-        if (fromPath && !existsSync(fromPath)) throw new Error(`找不到要导入的文件：${fromPath}`)
+        if (fromPath && !existsSync(fromPath)) throw new ToolFailure('file_missing', `找不到要导入的文件：${fromPath}`)
         try {
           await readModel(key, dir)
-          throw new Error(`模型已存在：${key}（要改的话用 action=update）`)
+          throw new ToolFailure('conflict', `模型已存在：${key}（要改的话用 action=update）`)
         } catch (err) {
           if (/模型已存在/.test(String(err.message))) throw err
         }
@@ -5991,7 +6019,7 @@ __out = {"ok": True, "exported": ${targetJson}, "volume": round(scene.Volume, 3)
           for (const raw of Array.isArray(args.features) ? args.features : []) {
             doc.features.push(normalizeFeature(doc, raw))
           }
-          if (!doc.features.length) throw new Error('特征模型至少要有一个 feature，例如 {kind:"box", size:[60,40,20]}')
+          if (!doc.features.length) throw new ToolFailure('bad-input', '特征模型至少要有一个 feature，例如 {kind:"box", size:[60,40,20]}')
           doc.folder = normalizeFolder(args.folder ?? '')
           doc.paramMeta = normalizeParamMeta(args.paramMeta, doc.params)
           const result = await rebuild(doc, dir, { note: args.note ?? 'create' })
@@ -6089,10 +6117,10 @@ __out = {"ok": True, "exported": ${targetJson}, "volume": round(scene.Volume, 3)
         }
         if (process.env.CAD_DEBUG_META) console.error('[upd]', doc.name, 'params', JSON.stringify(doc.params), 'pm', JSON.stringify(doc.paramMeta), 'argPM', JSON.stringify(args.paramMeta))
         if (Array.isArray(args.features)) {
-          if (doc.kind !== 'features') throw new Error(`${doc.name} 是脚本模型；要换成特征列表请新建一个 kind="features" 的模型`)
+          if (doc.kind !== 'features') throw new ToolFailure('bad-input', `${doc.name} 是脚本模型；要换成特征列表请新建一个 kind="features" 的模型`)
           doc.features = []
           for (const raw of args.features) doc.features.push(normalizeFeature(doc, raw))
-          if (!doc.features.length) throw new Error('features 不能为空：至少留一个图元')
+          if (!doc.features.length) throw new ToolFailure('bad-input', 'features 不能为空：至少留一个图元')
         }
         if (typeof args.script === 'string' && args.script.trim()) doc.script = args.script
         const result = await rebuild(doc, dir, { note: args.note ?? 'update' })
@@ -6135,10 +6163,10 @@ __out = {"ok": True, "exported": ${targetJson}, "volume": round(scene.Volume, 3)
         const wantRev = Number.isInteger(args.rev) ? args.rev : null
         if (wantRev !== null) {
           if (wantRev < 0 || wantRev >= doc.history.length) {
-            throw new Error(`rev 超出范围：0..${doc.history.length - 1}（这个模型有 ${doc.history.length} 条历史）`)
+            throw new ToolFailure('conflict', `rev 超出范围：0..${doc.history.length - 1}（这个模型有 ${doc.history.length} 条历史）`)
           }
           const entry = doc.history[wantRev]
-          if (!entry?.prev) throw new Error(`第 ${wantRev} 版没有记录可回退的脚本状态`)
+          if (!entry?.prev) throw new ToolFailure('conflict', `第 ${wantRev} 版没有记录可回退的脚本状态`)
           const beforeStats = { volume: doc.stats?.volume ?? null, faces: doc.stats?.faces ?? null }
           doc.script = entry.prev.script
           doc.params = entry.prev.params ?? doc.params
@@ -6153,7 +6181,7 @@ __out = {"ok": True, "exported": ${targetJson}, "volume": round(scene.Volume, 3)
           return outRev
         }
         const last = doc.history.pop()
-        if (!last) throw new Error(`${doc.name} 没有可回退的历史`)
+        if (!last) throw new ToolFailure('conflict', `${doc.name} 没有可回退的历史`)
         if (last.prev) {
           doc.script = last.prev.script
           doc.params = last.prev.params
@@ -6171,7 +6199,7 @@ __out = {"ok": True, "exported": ${targetJson}, "volume": round(scene.Volume, 3)
         const key = checkName(args.name)
         const file = modelFile(key, dir)
         let bytes = null
-        try { bytes = await readFile(file) } catch { throw new Error(`没有这个模型：${key}`) }
+        try { bytes = await readFile(file) } catch { throw new ToolFailure('missing', `没有这个模型：${key}`) }
         const sceneRow = bridge.history.find((h) => h.title === key || (h.docKey === `model:${key}`))
         bridge.journal({
           kind: 'doc',
@@ -6191,7 +6219,7 @@ __out = {"ok": True, "exported": ${targetJson}, "volume": round(scene.Volume, 3)
             return { model: key }
           },
         })
-        await unlink(file).catch(() => { throw new Error(`没有这个模型：${key}`) })
+        await unlink(file).catch(() => { throw new ToolFailure('missing', `没有这个模型：${key}`) })
         return { ok: true, name: key, deleted: true, dir }
       }
 
@@ -6219,8 +6247,8 @@ __out = {"ok": True, "exported": ${targetJson}, "volume": round(scene.Volume, 3)
         if (to === key) return { ok: true, name: key, renamed: false, dir }
         const from = modelFile(key, dir)
         const dest = modelFile(to, dir)
-        const existing = await readModel(key, dir).catch(() => { throw new Error(`没有这个模型：${key}`) })
-        try { await readModel(to, dir); throw new Error(`目标名字已被占用：${to}`) } catch (err) { if (/已被占用/.test(String(err.message))) throw err }
+        const existing = await readModel(key, dir).catch(() => { throw new ToolFailure('missing', `没有这个模型：${key}`) })
+        try { await readModel(to, dir); throw new ToolFailure('conflict', `目标名字已被占用：${to}`) } catch (err) { if (/已被占用/.test(String(err.message))) throw err }
         // The name lives inside the JSON too, so rewrite the document under the
         // new name instead of copying bytes: a byte copy would keep `name: old`
         // inside the file and the model list would keep showing the old name.
@@ -6266,9 +6294,9 @@ __out = {"ok": True, "exported": ${targetJson}, "volume": round(scene.Volume, 3)
       if (action === 'duplicate') {
         const key = checkName(args.name)
         const to = checkName(args.to ?? args.newName)
-        if (to === key) throw new Error('复制到自己：to 必须与 name 不同')
-        const bytes = await readFile(modelFile(key, dir)).catch(() => { throw new Error(`没有这个模型：${key}`) })
-        try { await readModel(to, dir); throw new Error(`目标名字已被占用：${to}`) } catch (err) { if (/已被占用/.test(String(err.message))) throw err }
+        if (to === key) throw new ToolFailure('bad-input', '复制到自己：to 必须与 name 不同')
+        const bytes = await readFile(modelFile(key, dir)).catch(() => { throw new ToolFailure('missing', `没有这个模型：${key}`) })
+        try { await readModel(to, dir); throw new ToolFailure('conflict', `目标名字已被占用：${to}`) } catch (err) { if (/已被占用/.test(String(err.message))) throw err }
         await writeFile(modelFile(to, dir), bytes)
         const doc = await readModel(to, dir)
         // A copy starts its own line: no run history, no scene pointer, and no
@@ -6286,7 +6314,7 @@ __out = {"ok": True, "exported": ${targetJson}, "volume": round(scene.Volume, 3)
         return { ...result, name: to, kind: doc.kind, copiedFrom: key, ...(doc.kind === 'features' ? { features: publicFeatures(doc) } : {}) }
       }
 
-      throw new Error(`未知 action：${action}`)
+      throw new ToolFailure('bad-input', `未知 action：${action}`)
   }
 
   // ---- Panel routes ------------------------------------------------------
