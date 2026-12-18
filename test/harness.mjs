@@ -402,7 +402,9 @@ endsolid t
   ok('exported STL reopens', stlBack.ok === true && stlBack.triangles === 12, String(stlBack.triangles))
 
   const badFormat = await call('cad_studio_export', { target: `${dir}/x.xyz`, source: step })
-  ok('export rejects unknown format', badFormat.ok === false && /unsupported export format/i.test(String(badFormat.error)), String(badFormat.error).slice(0, 90))
+  ok('export rejects unknown format as unsupported', badFormat.ok === false && badFormat.code === 'unsupported'
+    && /不支持的导出格式/.test(String(badFormat.error)) && Array.isArray(badFormat.allowed) && badFormat.allowed.includes('.stl'),
+    `${badFormat.code} ${String(badFormat.error).slice(0, 70)} allowed=${JSON.stringify(badFormat.allowed)}`)
 
   const svg = `${dir}/box.svg`
   const drawing = await call('cad_studio_sheet', { frame: false, target: svg, source: step })
@@ -997,7 +999,8 @@ endsolid t
     const driven = await call('cad_studio_drive', { assembly: asm.assembly, joint: 'cyl', value: 90 })
     ok('a cylindrical joint drives its rotation', driven.ok === true, String(driven.error || ''))
     const badKind = await call('cad_studio_joint', { action: 'set', assembly: asm.assembly, joint: 'x', instance: 'arm', type: 'screw' })
-    ok('an unknown joint kind falls back to revolute', badKind.ok === true && badKind.joint.type === 'revolute', JSON.stringify(badKind.joint?.type))
+    ok('an unknown joint kind is bad-input before Python with allowed', badKind.ok === false && badKind.code === 'bad-input'
+      && Array.isArray(badKind.allowed) && badKind.allowed.includes('revolute'), JSON.stringify(badKind).slice(0, 140))
   }
 
   // ---- 7o2. vars + expressions, and the three extra joint kinds ----------
@@ -3302,6 +3305,85 @@ for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [di
   ok('measure: unknown assembly → assembly_not_found', asmMissing.ok === false && asmMissing.code === 'assembly_not_found', JSON.stringify(asmMissing).slice(0, 120))
   const twoSources = await callL('sheet', { source: `${TMPROOT}/a.step`, model: 'm', target: `${TMPROOT}/nope-out.svg` })
   ok('sheet: source and model together → bad-input', twoSources.ok === false && twoSources.code === 'bad-input', JSON.stringify(twoSources).slice(0, 120))
+}
+
+// ---- 8r. #64/#66: enum validation before Python, machine-readable answers,
+// clean stdout, selftest, and output schema completeness --------------------
+{
+  const local = new Map()
+  const c = { logger: ctx.logger, effect: (fn) => fn(), get: () => undefined, webServer: { register: () => () => {} },
+    tools: { register: (d) => { local.set(d.name, d); return () => {} } } }
+  apply(c, { modelsDir: join(TMPROOT, 'schema-models'), dataDir: DATA_DIR })
+  const callL = async (name, args) => {
+    const def = local.get('cad_studio_' + name)
+    if (!def) throw new Error('tool not registered: ' + name)
+    return await def.execute(args ?? {}, undefined)
+  }
+  const axisBad = await callL('section', { source: `${TMPROOT}/harness_part.step`, axis: 'Q' })
+  ok('enum: section axis "Q" rejected before Python with allowed', axisBad.ok === false && axisBad.code === 'bad-input'
+    && Array.isArray(axisBad.allowed) && axisBad.allowed.join(',') === 'X,Y,Z' && /axis/.test(String(axisBad.error)), JSON.stringify(axisBad).slice(0, 160))
+  const sizeBad = await callL('preview', { source: `${TMPROOT}/harness_part.step`, size: 'A9' })
+  ok('enum: preview size "A9" → bad-input + allowed', sizeBad.ok === false && sizeBad.code === 'bad-input' && Array.isArray(sizeBad.allowed) && sizeBad.allowed.includes('A4'), JSON.stringify(sizeBad).slice(0, 140))
+  const projBad = await callL('sheet', { source: `${TMPROOT}/harness_part.step`, projection: 'bogus', target: `${TMPROOT}/8r-no.svg` })
+  ok('enum: sheet projection "bogus" → bad-input + allowed', projBad.ok === false && projBad.code === 'bad-input' && Array.isArray(projBad.allowed) && projBad.allowed.join(',') === 'first,third', JSON.stringify(projBad).slice(0, 140))
+  const viewsBad = await callL('sheet', { source: `${TMPROOT}/harness_part.step`, views: ['front', 'rear'], target: `${TMPROOT}/8r-no.svg` })
+  ok('enum: sheet views[1]="rear" → bad-input + allowed', viewsBad.ok === false && viewsBad.code === 'bad-input' && Array.isArray(viewsBad.allowed) && viewsBad.allowed.includes('right'), JSON.stringify(viewsBad).slice(0, 140))
+  const fmtBad = await callL('preview', { source: `${TMPROOT}/harness_part.step`, format: 'bmp' })
+  ok('enum: preview format "bmp" → bad-input + allowed', fmtBad.ok === false && fmtBad.code === 'bad-input' && Array.isArray(fmtBad.allowed) && fmtBad.allowed.join(',') === 'png,svg', JSON.stringify(fmtBad).slice(0, 140))
+  const sizeCase = await callL('sheet', { code: 'import Part\nscene = Part.makeBox(10,10,10)', size: 'a4', target: join(TMPROOT, '8r-case.svg'), title: '8r' })
+  ok('enum: sheet size "a4" folds to A4 and still renders', sizeCase.ok === true && existsSync(join(TMPROOT, '8r-case.svg')), JSON.stringify(sizeCase).slice(0, 140))
+
+  const meshObj = await callL('mesh', { source: `${TMPROOT}/harness_part.step`, target: `${TMPROOT}/8r.obj` })
+  ok('mesh: .obj target rejected as bad-input with allowed .stl', meshObj.ok === false && meshObj.code === 'bad-input'
+    && Array.isArray(meshObj.allowed) && meshObj.allowed.join(',') === '.stl' && !existsSync(`${TMPROOT}/8r.obj`), JSON.stringify(meshObj).slice(0, 140))
+  const expObj = await callL('export', { source: `${TMPROOT}/harness_part.step`, target: `${TMPROOT}/8r.obj` })
+  ok('export: .obj target is unsupported (not kernel_failed) with allowed', expObj.ok === false && expObj.code === 'unsupported'
+    && Array.isArray(expObj.allowed) && expObj.allowed.includes('.step') && !existsSync(`${TMPROOT}/8r.obj`), JSON.stringify(expObj).slice(0, 160))
+  const expNoExt = await callL('export', { source: `${TMPROOT}/harness_part.step`, target: `${TMPROOT}/8r-noext` })
+  ok('export: target without extension is bad-input', expNoExt.ok === false && expNoExt.code === 'bad-input', JSON.stringify(expNoExt).slice(0, 120))
+
+  const noShape = await callL('check', { code: '__out = {"shape": Part.makeBox(1,1,1)}' })
+  ok('check(code=…) names code, not 文件, when no shape is produced', noShape.ok === false
+    && Array.isArray(noShape.problems) && /没有实体：code 里/.test(String(noShape.problems[0])) && !/文件/.test(String(noShape.problems[0])),
+    JSON.stringify(noShape).slice(0, 200))
+
+  const cleanOut = await callL('export', { source: `${TMPROOT}/harness_part.step`, target: `${TMPROOT}/8r-clean.step` })
+  ok('export stdout carries no FreeCAD banner / STEP statistics', cleanOut.ok === true
+    && !/FreeCAD|Statistics on Transfer|Transfer Mode/.test(String(cleanOut.stdout ?? '')), `stdout=${String(cleanOut.stdout ?? '').slice(0, 120)}`)
+
+  const asmBad = await callL('assembly', { assembly: 'asm-nope' })
+  ok('assembly: unknown asm id → assembly_not_found + available', asmBad.ok === false && asmBad.code === 'assembly_not_found'
+    && Array.isArray(asmBad.available) && asmBad.available.length > 0, JSON.stringify(asmBad).slice(0, 160))
+  const depsBad = await callL('deps', { action: 'list', assembly: 'asm-nope' })
+  ok('deps: unknown asm id → assembly_not_found + available', depsBad.ok === false && depsBad.code === 'assembly_not_found'
+    && Array.isArray(depsBad.available), JSON.stringify(depsBad).slice(0, 160))
+  const jointBad = await callL('joint', { assembly: 'asm-nope' })
+  ok('joint: unknown asm id → available[]', jointBad.ok === false && jointBad.code === 'assembly_not_found'
+    && Array.isArray(jointBad.available) && jointBad.available.length > 0, JSON.stringify(jointBad).slice(0, 160))
+
+  const missFile = await callL('measure', { source: join(TMPROOT, '8r-nope.step') })
+  ok('file_missing carries candidates[]', missFile.ok === false && missFile.code === 'file_missing'
+    && Array.isArray(missFile.candidates) && missFile.candidates.length > 0, JSON.stringify(missFile).slice(0, 200))
+
+  // output.schema: every schema carries shared failure fields + partial note;
+  // measure/check cover the real return fields instead of a three-key stub.
+  const schemas = [...local.entries()].filter(([, d]) => d.output?.schema)
+  const noPartial = schemas.filter(([, d]) => !/partial/.test(String(d.output.schema.description ?? ''))).map(([n]) => n)
+  ok('schema: every output.schema is marked partial or complete', noPartial.length === 0, noPartial.join(' '))
+  const bareFail = schemas.filter(([, d]) => !d.output.schema.properties?.allowed || !d.output.schema.properties?.candidates).map(([n]) => n)
+  ok('schema: shared failure fields (allowed/candidates/available) declared everywhere', bareFail.length === 0, bareFail.join(' '))
+  ok('schema: measure declares its real fields (bounds/size/centroid/distance)',
+    ['bounds', 'size', 'centroid', 'distance', 'density_g_cm3', 'mass_g', 'faces', 'edges'].every((k) => local.get('cad_studio_measure').output.schema.properties[k]),
+    Object.keys(local.get('cad_studio_measure').output.schema.properties).join(','))
+  ok('schema: check declares solids[] fields', !!(local.get('cad_studio_check').output.schema.properties.solids?.items?.properties?.thinWalls),
+    JSON.stringify(local.get('cad_studio_check').output.schema.properties.solids ?? {}).slice(0, 120))
+
+  const self = await callL('selftest', {})
+  const names = (self.cases ?? []).map((x) => x.name).join(',')
+  ok('selftest: all real cases pass and report version/pid', self.ok === true && self.failed === 0
+    && typeof self.version === 'string' && self.version.length > 0 && Number.isFinite(self.workerPid) && self.workerPid > 0
+    && ['kernel', 'worker.reuse', 'measure', 'check', 'joint', 'interference', 'sheet.render', 'preview.render'].every((n) => names.includes(n)),
+    `ok=${self.ok} failed=${self.failed} pid=${self.workerPid} cases=${names}`)
 }
 
 // #57 resident-worker lifecycle: timeout kills the kernel with a clear error and
