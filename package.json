@@ -1,8 +1,8 @@
 {
   "name": "dsh-cad-studio",
-  "version": "0.49.0",
+  "version": "0.50.0",
   "type": "module",
-  "description": "CAD Studio — FreeCAD 桥（给 AI 的 28 个工具）+ Web 右栏 3D 面板：建模/装配/关节运动/出图/多页签查看",
+  "description": "CAD Studio — FreeCAD 桥（给 AI 的 30 个工具）+ Web 右栏 3D 面板：建模/装配/关节运动/出图/多页签查看",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -14,7 +14,10 @@
     "cordis.patch.yml",
     "assets/*",
     "locale/*.json",
-    "py"
+    "py",
+    "CHANGELOG.md",
+    "docs",
+    "LICENSE"
   ],
   "dsh": {
     "bundle": {

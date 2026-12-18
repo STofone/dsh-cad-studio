@@ -19,7 +19,7 @@ import { win32 as winPath, posix as posixPath } from 'node:path'
 import crypto from 'node:crypto'
 import { mkdtemp, mkdir, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { gzipSync } from 'node:zlib'
+import { deflateSync, gzipSync } from 'node:zlib'
 import { fileURLToPath } from 'node:url'
 import { basename, dirname, join, resolve } from 'node:path'
 
@@ -265,6 +265,17 @@ const renderDoctor = (v) => {
   for (const c of v.checks || []) lines.push(`- ${c}`)
   const caps = Object.entries(v.capabilities || {}).map(([k, ok]) => `${k}=${ok ? 'yes' : 'no'}`).join(' ')
   if (caps) lines.push(`capabilities: ${caps}`)
+  // #70 item 3: the queue fields used to exist only in the JSON result and
+  // never reached the text a person actually reads.
+  const q = Number(v.queue ?? 0)
+  const run = Number(v.running ?? 0)
+  const busy = v.runningTool ? ` · ${v.runningTool}` : ''
+  const elapsed = Number(v.elapsedMs) > 0 ? ` ${v.elapsedMs}ms` : ''
+  const session = v.runningSession ? ` · ${v.runningSession}` : ''
+  lines.push(`queue: ${q} waiting, ${run} running${busy}${elapsed}${session}`)
+  if (v.schemaVersion !== undefined) {
+    lines.push(`state: schemaVersion ${v.schemaVersion}${v.stateLegacy ? ' (legacy, will migrate on next write)' : ''}`)
+  }
   return lines.join('\n')
 }
 
@@ -1566,6 +1577,9 @@ class FreeCadBridge {
       })),
     }
     await writeFile(join(dir, 'state.json'), JSON.stringify(pointer), 'utf8')
+    // #70 item 2: the file on disk is now in the current format, so a legacy
+    // read from before this write no longer describes the store.
+    this.stateLegacy = false
   }
 
   /** Publish a scene payload: sequence it, record stats, mirror it to disk. */
@@ -2896,6 +2910,393 @@ function sessionWorkspace(exec) {
   return absolute ? cwd : ''
 }
 
+// ---------------------------------------------------------------------------
+// Shaded 3D renderer + PNG / GIF encoders (issue #71)
+//
+// A small software rasteriser: every triangle of the solved assembly (or any
+// single-shape source) is projected with a pinhole camera, shaded by its
+// world-space normal and written into a z-buffer. PNG uses node's built-in
+// zlib and GIF a small LZW encoder, so neither needs a native module or an
+// external browser. Flat per-triangle shading with a directional light is
+// enough to tell a gold beak from a black tyre; it is a shaded preview, not a
+// ray tracer.
+// ---------------------------------------------------------------------------
+const crossVec = (a, b) => [
+  a[1] * b[2] - a[2] * b[1],
+  a[2] * b[0] - a[0] * b[2],
+  a[0] * b[1] - a[1] * b[0],
+]
+const RENDER_BG = [246, 247, 249]
+const RENDER_PALETTE = [
+  [0.78, 0.80, 0.84], [0.86, 0.72, 0.52], [0.55, 0.70, 0.86], [0.68, 0.80, 0.62],
+  [0.86, 0.62, 0.62], [0.72, 0.64, 0.84], [0.80, 0.78, 0.50], [0.52, 0.76, 0.78],
+]
+const GIF_PALETTE = [
+  [246, 247, 249], [52, 73, 94], [236, 240, 241], [231, 76, 60],
+  [52, 152, 219], [46, 204, 113], [243, 156, 18], [155, 89, 182],
+  [149, 165, 166], [230, 126, 34], [39, 174, 96], [41, 128, 185],
+  [192, 57, 43], [127, 140, 141], [44, 62, 80], [211, 84, 0],
+]
+const CRC32_TABLE = (() => {
+  const t = new Uint32Array(256)
+  for (let n = 0; n < 256; n += 1) {
+    let c = n
+    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+    t[n] = c >>> 0
+  }
+  return t
+})()
+function crc32(buf) {
+  let c = 0xffffffff
+  for (let i = 0; i < buf.length; i += 1) c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8)
+  return (c ^ 0xffffffff) >>> 0
+}
+function pngChunk(type, data) {
+  const len = Buffer.alloc(4)
+  len.writeUInt32BE(data.length, 0)
+  const body = Buffer.concat([Buffer.from(type, 'ascii'), data])
+  const crc = Buffer.alloc(4)
+  crc.writeUInt32BE(crc32(body), 0)
+  return Buffer.concat([len, body, crc])
+}
+/** 8-bit RGB PNG from a flat w*h*3 buffer. */
+function encodePng(rgb, w, h) {
+  const stride = w * 3
+  const raw = Buffer.alloc((stride + 1) * h)
+  for (let y = 0; y < h; y += 1) {
+    raw[y * (stride + 1)] = 0
+    rgb.copy(raw, y * (stride + 1) + 1, y * stride, y * stride + stride)
+  }
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(w, 0)
+  ihdr.writeUInt32BE(h, 4)
+  ihdr[8] = 8
+  ihdr[9] = 2
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', deflateSync(raw)),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ])
+}
+/** LZW-encode one GIF frame (8-bit indices) into data sub-blocks. */
+function gifLzw(indices) {
+  const out = []
+  let cur = 0
+  let bits = 0
+  const emit = (code, size) => {
+    cur |= code << bits
+    bits += size
+    while (bits >= 8) {
+      out.push(cur & 0xff)
+      cur >>>= 8
+      bits -= 8
+    }
+  }
+  const clearCode = 256
+  const endCode = 257
+  let nextCode = 258
+  let codeSize = 9
+  let dict = new Map()
+  emit(clearCode, codeSize)
+  let prev = indices[0]
+  for (let i = 1; i < indices.length; i += 1) {
+    const k = indices[i]
+    const key = (prev << 8) | k
+    const found = dict.get(key)
+    if (found !== undefined) {
+      prev = found
+      continue
+    }
+    emit(prev, codeSize)
+    if (nextCode < 4096) {
+      dict.set(key, nextCode)
+      nextCode += 1
+      if (nextCode > (1 << codeSize) && codeSize < 12) codeSize += 1
+    } else {
+      emit(clearCode, codeSize)
+      dict = new Map()
+      nextCode = 258
+      codeSize = 9
+    }
+    prev = k
+  }
+  emit(prev, codeSize)
+  emit(endCode, codeSize)
+  if (bits > 0) out.push(cur & 0xff)
+  const data = Buffer.from(out)
+  const blocks = []
+  for (let i = 0; i < data.length; i += 255) {
+    const part = data.subarray(i, Math.min(data.length, i + 255))
+    blocks.push(Buffer.from([part.length]), part)
+  }
+  blocks.push(Buffer.from([0]))
+  return Buffer.concat(blocks)
+}
+/** Animated GIF from an array of index buffers (same w/h), looping forever. */
+function encodeGif(frames, w, h, delayCs = 8) {
+  const parts = [Buffer.from('GIF89a', 'ascii')]
+  const head = Buffer.alloc(7)
+  head.writeUInt16LE(w, 0)
+  head.writeUInt16LE(h, 2)
+  head[4] = 0xf7
+  parts.push(head)
+  const gct = Buffer.alloc(256 * 3)
+  for (let i = 0; i < GIF_PALETTE.length; i += 1) {
+    gct[i * 3] = GIF_PALETTE[i][0]
+    gct[i * 3 + 1] = GIF_PALETTE[i][1]
+    gct[i * 3 + 2] = GIF_PALETTE[i][2]
+  }
+  parts.push(gct)
+  parts.push(Buffer.concat([Buffer.from([0x21, 0xff, 0x0b]), Buffer.from('NETSCAPE2.0', 'ascii'), Buffer.from([0x03, 0x01, 0x00, 0x00, 0x00])]))
+  for (const frame of frames) {
+    const gce = Buffer.alloc(8)
+    gce[0] = 0x21
+    gce[1] = 0xf9
+    gce[2] = 4
+    gce[3] = 0x04
+    gce.writeUInt16LE(delayCs, 4)
+    gce[6] = 0
+    gce[7] = 0
+    parts.push(gce)
+    const desc = Buffer.alloc(10)
+    desc[0] = 0x2c
+    desc.writeUInt16LE(w, 5)
+    desc.writeUInt16LE(h, 7)
+    parts.push(desc)
+    parts.push(Buffer.from([8]))
+    parts.push(gifLzw(frame))
+  }
+  parts.push(Buffer.from([0x3b]))
+  return Buffer.concat(parts)
+}
+/** Map an RGB buffer to the nearest GIF palette index (16 colours + background). */
+function gifIndex(rgb, w, h) {
+  const out = Buffer.alloc(w * h)
+  for (let i = 0; i < w * h; i += 1) {
+    const r = rgb[i * 3]
+    const g = rgb[i * 3 + 1]
+    const b = rgb[i * 3 + 2]
+    let best = 0
+    let bestD = Infinity
+    for (let p = 0; p < GIF_PALETTE.length; p += 1) {
+      const dr = r - GIF_PALETTE[p][0]
+      const dg = g - GIF_PALETTE[p][1]
+      const db = b - GIF_PALETTE[p][2]
+      const d = dr * dr + dg * dg + db * db
+      if (d < bestD) {
+        bestD = d
+        best = p
+      }
+    }
+    out[i] = best
+  }
+  return out
+}
+
+/**
+ * Rasterise `parts` placed by `instances` (the published-scene shape) into an
+ * RGB buffer. Returns null when there is nothing to draw. `camera` is the
+ * resolved camera so an animation can hold the same view across frames.
+ */
+function renderGeometry(parts, instances, opts = {}) {
+  const W = Math.max(16, Math.min(4000, Math.round(Number(opts.width) || 720)))
+  const H = Math.max(16, Math.min(4000, Math.round(Number(opts.height) || 540)))
+  const byId = new Map((parts || []).map((p) => [p.id, p]))
+  const useColors = opts.colors !== false
+  const meshes = []
+  for (const inst of instances || []) {
+    const part = byId.get(inst.part)
+    if (!part || !Array.isArray(part.verts) || !Array.isArray(part.tris) || part.verts.length < 9 || part.tris.length < 3) continue
+    const r = Array.isArray(inst.rot) && inst.rot.length === 9 ? inst.rot : [1, 0, 0, 0, 1, 0, 0, 0, 1]
+    const t = Array.isArray(inst.translate) && inst.translate.length === 3 ? inst.translate : [0, 0, 0]
+    const v = part.verts
+    const world = new Float64Array(v.length)
+    for (let i = 0; i + 2 < v.length; i += 3) {
+      const x = v[i]
+      const y = v[i + 1]
+      const z = v[i + 2]
+      world[i] = r[0] * x + r[1] * y + r[2] * z + t[0]
+      world[i + 1] = r[3] * x + r[4] * y + r[5] * z + t[1]
+      world[i + 2] = r[6] * x + r[7] * y + r[8] * z + t[2]
+    }
+    let color
+    if (!useColors) color = [0.72, 0.74, 0.78]
+    else if (Array.isArray(part.color) && part.color.length === 3) color = part.color.map((c) => Math.max(0, Math.min(1, Number(c) || 0)))
+    else color = RENDER_PALETTE[meshes.length % RENDER_PALETTE.length]
+    meshes.push({ world, tris: part.tris, color })
+  }
+  if (!meshes.length) return null
+  let mnx = Infinity
+  let mny = Infinity
+  let mnz = Infinity
+  let mxx = -Infinity
+  let mxy = -Infinity
+  let mxz = -Infinity
+  for (const m of meshes) {
+    const w = m.world
+    for (let i = 0; i + 2 < w.length; i += 3) {
+      if (w[i] < mnx) mnx = w[i]
+      if (w[i] > mxx) mxx = w[i]
+      if (w[i + 1] < mny) mny = w[i + 1]
+      if (w[i + 1] > mxy) mxy = w[i + 1]
+      if (w[i + 2] < mnz) mnz = w[i + 2]
+      if (w[i + 2] > mxz) mxz = w[i + 2]
+    }
+  }
+  const center = [(mnx + mxx) / 2, (mny + mxy) / 2, (mnz + mxz) / 2]
+  const radius = Math.max(1e-6, Math.hypot(mxx - mnx, mxy - mny, mxz - mnz) / 2)
+  const cam = opts.camera && typeof opts.camera === 'object' ? opts.camera : {}
+  const fov = Number.isFinite(Number(cam.fov)) ? Math.max(5, Math.min(120, Number(cam.fov))) : 30
+  const azimuth = Number.isFinite(Number(cam.azimuth)) ? Number(cam.azimuth) : 45
+  const elevation = Number.isFinite(Number(cam.elevation)) ? Math.max(-89, Math.min(89, Number(cam.elevation))) : 30
+  const target = Array.isArray(cam.target) && cam.target.length === 3 ? cam.target.map(Number) : center
+  const distance = Number.isFinite(Number(cam.distance)) && Number(cam.distance) > 0
+    ? Number(cam.distance)
+    : (radius / Math.sin(((fov * Math.PI) / 180) / 2)) * 1.05
+  const az = (azimuth * Math.PI) / 180
+  const el = (elevation * Math.PI) / 180
+  const dir = [Math.cos(el) * Math.cos(az), Math.cos(el) * Math.sin(az), Math.sin(el)]
+  const pos = [target[0] + dir[0] * distance, target[1] + dir[1] * distance, target[2] + dir[2] * distance]
+  const forward = [-dir[0], -dir[1], -dir[2]]
+  let right = crossVec(forward, [0, 0, 1])
+  if (Math.hypot(right[0], right[1], right[2]) < 1e-9) right = [1, 0, 0]
+  right = normVec(right)
+  const up = normVec(crossVec(right, forward))
+  const focal = (H / 2) / Math.tan(((fov * Math.PI) / 180) / 2)
+  const light = normVec([
+    right[0] * 0.35 + up[0] * 0.55 - forward[0] * 0.75,
+    right[1] * 0.35 + up[1] * 0.55 - forward[1] * 0.75,
+    right[2] * 0.35 + up[2] * 0.55 - forward[2] * 0.75,
+  ])
+  const rgb = Buffer.alloc(W * H * 3)
+  for (let i = 0; i < W * H; i += 1) {
+    rgb[i * 3] = RENDER_BG[0]
+    rgb[i * 3 + 1] = RENDER_BG[1]
+    rgb[i * 3 + 2] = RENDER_BG[2]
+  }
+  const zbuf = new Float32Array(W * H).fill(Infinity)
+  const halfW = W / 2
+  const halfH = H / 2
+  let triangles = 0
+  for (const m of meshes) {
+    const v = m.world
+    const n = v.length / 3
+    const sx = new Float64Array(n)
+    const sy = new Float64Array(n)
+    const sz = new Float64Array(n)
+    for (let i = 0, j = 0; i < v.length; i += 3, j += 1) {
+      const rx = v[i] - pos[0]
+      const ry = v[i + 1] - pos[1]
+      const rz = v[i + 2] - pos[2]
+      const cx = rx * right[0] + ry * right[1] + rz * right[2]
+      const cy = rx * up[0] + ry * up[1] + rz * up[2]
+      const cz = rx * forward[0] + ry * forward[1] + rz * forward[2]
+      sz[j] = cz
+      if (cz > 1e-6) {
+        sx[j] = halfW + (cx / cz) * focal
+        sy[j] = halfH - (cy / cz) * focal
+      } else {
+        sx[j] = NaN
+        sy[j] = NaN
+      }
+    }
+    const tris = m.tris
+    for (let ti = 0; ti + 2 < tris.length; ti += 3) {
+      const ia = tris[ti]
+      const ib = tris[ti + 1]
+      const ic = tris[ti + 2]
+      const za = sz[ia]
+      const zb = sz[ib]
+      const zc = sz[ic]
+      if (!(za > 1e-4 && zb > 1e-4 && zc > 1e-4)) continue
+      const ax = sx[ia]
+      const ay = sy[ia]
+      const bx = sx[ib]
+      const by = sy[ib]
+      const cx = sx[ic]
+      const cy = sy[ic]
+      if (!(Number.isFinite(ax) && Number.isFinite(ay) && Number.isFinite(bx) && Number.isFinite(by) && Number.isFinite(cx) && Number.isFinite(cy))) continue
+      const area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+      if (Math.abs(area) < 1e-9) continue
+      const minx = Math.max(0, Math.floor(Math.min(ax, bx, cx)))
+      const maxx = Math.min(W - 1, Math.ceil(Math.max(ax, bx, cx)))
+      const miny = Math.max(0, Math.floor(Math.min(ay, by, cy)))
+      const maxy = Math.min(H - 1, Math.ceil(Math.max(ay, by, cy)))
+      if (maxx < minx || maxy < miny) continue
+      // World-space normal, oriented toward the camera.
+      const e1x = v[ib * 3] - v[ia * 3]
+      const e1y = v[ib * 3 + 1] - v[ia * 3 + 1]
+      const e1z = v[ib * 3 + 2] - v[ia * 3 + 2]
+      const e2x = v[ic * 3] - v[ia * 3]
+      const e2y = v[ic * 3 + 1] - v[ia * 3 + 1]
+      const e2z = v[ic * 3 + 2] - v[ia * 3 + 2]
+      let nx = e1y * e2z - e1z * e2y
+      let ny = e1z * e2x - e1x * e2z
+      let nz = e1x * e2y - e1y * e2x
+      const nl = Math.hypot(nx, ny, nz)
+      if (nl < 1e-12) continue
+      nx /= nl
+      ny /= nl
+      nz /= nl
+      const gx = (v[ia * 3] + v[ib * 3] + v[ic * 3]) / 3
+      const gy = (v[ia * 3 + 1] + v[ib * 3 + 1] + v[ic * 3 + 1]) / 3
+      const gz = (v[ia * 3 + 2] + v[ib * 3 + 2] + v[ic * 3 + 2]) / 3
+      const vx = pos[0] - gx
+      const vy = pos[1] - gy
+      const vz = pos[2] - gz
+      if (nx * vx + ny * vy + nz * vz < 0) {
+        nx = -nx
+        ny = -ny
+        nz = -nz
+      }
+      const diff = Math.max(0, nx * light[0] + ny * light[1] + nz * light[2])
+      // Half-vector specular for a little material definition.
+      const vl = Math.hypot(vx, vy, vz) || 1
+      let hx = light[0] + vx / vl
+      let hy = light[1] + vy / vl
+      let hz = light[2] + vz / vl
+      const hl = Math.hypot(hx, hy, hz) || 1
+      hx /= hl
+      hy /= hl
+      hz /= hl
+      const spec = Math.pow(Math.max(0, nx * hx + ny * hy + nz * hz), 24) * 0.22
+      const shade = 0.34 + 0.66 * diff
+      const cr = Math.max(0, Math.min(255, Math.round((m.color[0] * shade + spec) * 255)))
+      const cg = Math.max(0, Math.min(255, Math.round((m.color[1] * shade + spec) * 255)))
+      const cb = Math.max(0, Math.min(255, Math.round((m.color[2] * shade + spec) * 255)))
+      const inv = 1 / area
+      for (let py = miny; py <= maxy; py += 1) {
+        const fy = py + 0.5
+        for (let px = minx; px <= maxx; px += 1) {
+          const fx = px + 0.5
+          const wa = ((cx - bx) * (fy - by) - (cy - by) * (fx - bx)) * inv
+          const wb = ((ax - cx) * (fy - cy) - (ay - cy) * (fx - cx)) * inv
+          const wc = ((bx - ax) * (fy - ay) - (by - ay) * (fx - ax)) * inv
+          if (wa < 0 || wb < 0 || wc < 0) continue
+          const z = 1 / (wa / za + wb / zb + wc / zc)
+          const idx = py * W + px
+          if (z < zbuf[idx]) {
+            zbuf[idx] = z
+            const o = idx * 3
+            rgb[o] = cr
+            rgb[o + 1] = cg
+            rgb[o + 2] = cb
+          }
+        }
+      }
+      triangles += 1
+    }
+  }
+  return {
+    rgb,
+    width: W,
+    height: H,
+    triangles,
+    camera: { azimuth, elevation, distance, target, fov, position: pos },
+  }
+}
+
 export function apply(ctx, config) {
   const resolved = normalizeConfig(config)
   /**
@@ -3463,7 +3864,10 @@ __out = {
         queue: st.queue,
         running: st.running,
         runningTool: st.runningTool,
+        runningSession: st.runningSession,
         elapsedMs: st.elapsedMs,
+        schemaVersion: st.schemaVersion,
+        stateLegacy: st.stateLegacy,
       }
     },
   })
@@ -3513,11 +3917,12 @@ __out = {
 
   tool({
     name: 'cad_studio_run',
-    description: 'Run a FreeCAD Python script in freecadcmd headless. Bind the shape to show to a variable named `scene` (e.g. `scene = Part.makeBox(80,40,10)`) — it is tessellated and published to the CAD Studio panel; the result reports sceneId and published. Put extra data in the `__out` dict (or `__out["scene"]` for full control of parts/instances/colors). Measurement/verification scripts should pass publish:false — otherwise every probe becomes a row in the model list.',
+    description: 'Run a FreeCAD Python script in freecadcmd headless. Bind the shape to show to a variable named `scene` (e.g. `scene = Part.makeBox(80,40,10)`) — it is tessellated and published to the CAD Studio panel; the result reports sceneId and published. Put extra data in the `__out` dict (or `__out["scene"]` for full control of parts/instances/colors). Measurement/verification scripts should pass publish:false — otherwise every probe becomes a row in the model list. Pass `script` instead of `code` to run a .py file (workspace-relative or absolute): its sibling modules and `sys`/`os` are importable and `__name__` is "__main__".',
     parameters: {
       type: 'object',
       properties: {
         code: { type: 'string', description: 'FreeCAD Python source. Import Part/Import yourself; helpers describe(path)/_mesh(shape) are preloaded.' },
+        script: { type: 'string', description: 'Path to a FreeCAD Python script file (workspace-relative or absolute). Runs the file; sibling .py modules in the script directory and `sys`/`os` are importable, and `__name__` is "__main__". Use either script or code, not both.' },
         title: { type: 'string', description: 'Panel title for the published scene.' },
         publish: { type: 'boolean', description: 'Publish the bound shape as a panel scene (default true). Pass false for a probe that only measures.' },
         check: {
@@ -3526,15 +3931,34 @@ __out = {
           description: 'Files the script wrote: each is re-read after the run and reported as {path, exists, bytes, solids, volume, valid}. A 1.6 KB STEP shell shows up here as valid:false instead of passing silently.',
         },
       },
-      required: ['code'],
       additionalProperties: false,
     },
     output: {
       schema: { type: 'object', properties: { ok: { type: 'boolean' }, sceneId: { type: 'string' }, stderr: { type: 'string' } } },
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
     },
-    execute: async (args) => {
+    execute: async (args, exec) => {
       const files = Array.isArray(args.check) ? args.check.filter((x) => typeof x === 'string' && x) : []
+      const workspaceDir = sessionWorkspace(exec)
+      let source = typeof args.code === 'string' ? args.code : ''
+      let scriptFile = null
+      let scriptDir = null
+      if (typeof args.script === 'string' && args.script.trim()) {
+        if (source.trim()) return { ok: false, code: 'bad-input', error: 'script 和 code 二选一：不要同时给' }
+        const want = args.script.trim()
+        const abs = want.startsWith('/') || /^[A-Za-z]:[\\/]/.test(want) || want.startsWith('\\\\')
+        const resolved = abs ? want : join(workspaceDir || process.cwd(), want)
+        if (!existsSync(resolved)) return { ok: false, code: 'file_missing', error: `没有这个脚本：${want}`, candidates: fileCandidates(resolved) }
+        try {
+          source = readFileSync(resolved, 'utf8')
+        } catch (error) {
+          return { ok: false, code: 'file_missing', error: `读不了脚本 ${resolved}：${error?.message ?? error}` }
+        }
+        scriptFile = resolved
+        scriptDir = dirname(resolved)
+      } else if (!source.trim()) {
+        return { ok: false, code: 'bad-input', error: 'run 需要 code（内联 Python）或 script（脚本文件路径）' }
+      }
       const guard = files.length
         ? `
 # Re-read what the script wrote: FreeCAD's Part.export on a compound can emit a
@@ -3573,25 +3997,54 @@ __out["files"] = _checks
         'datetime', 're', 'collections', 'copy'])
       const importFind = []
       const importRe = /^[ \t]*(?:from[ \t]+([A-Za-z_][\w.]*)[ \t]+import|import[ \t]+([^\n]+))/gm
+      // Script mode runs a workspace .py file: besides the inline allowlist it
+      // may import sys/os and sibling modules from the script (or workspace)
+      // directory. Inline code keeps the strict list.
+      const SCRIPT_IMPORTS = new Set(['sys', 'os', 'pathlib', 'shutil', 'glob', 'time', 'traceback', 'tempfile', 'typing', 'dataclasses', 'enum', 'string', 'io'])
+      const allowedTop = (top) => {
+        if (RUN_IMPORTS.has(top)) return true
+        if (!scriptFile) return false
+        if (SCRIPT_IMPORTS.has(top)) return true
+        for (const dir of [scriptDir, workspaceDir].filter(Boolean)) {
+          try {
+            if (existsSync(join(dir, `${top}.py`)) || existsSync(join(dir, top))) return true
+          } catch {}
+        }
+        return false
+      }
       let im
-      while ((im = importRe.exec(args.code))) {
+      while ((im = importRe.exec(source))) {
         if (im[1]) {
           const top = im[1].split('.')[0]
-          if (!RUN_IMPORTS.has(top)) importFind.push(im[1])
+          if (!allowedTop(top)) importFind.push(im[1])
         } else {
           for (const mod of im[2].split(',').map((x) => x.trim().split(/\s+as\s+/)[0]).filter(Boolean)) {
             const top = mod.split('.')[0]
-            if (!RUN_IMPORTS.has(top)) importFind.push(mod)
+            if (!allowedTop(top)) importFind.push(mod)
           }
         }
       }
       if (importFind.length) {
-        return { ok: false, code: 'bad-input', error: `run 只允许这些模块：${[...RUN_IMPORTS].join(', ')}。被拒：${[...new Set(importFind)].join(', ')}（FreeCAD 写文件用 Part.export / Import.export；要跑 shell 请用 bash）` }
+        return { ok: false, code: 'bad-input', error: `run 只允许这些模块：${[...RUN_IMPORTS].join(', ')}${scriptFile ? '（脚本模式另允许 sys/os 与脚本目录里的 .py 模块）' : ''}。被拒：${[...new Set(importFind)].join(', ')}（FreeCAD 写文件用 Part.export / Import.export；要跑 shell 请用 bash）` }
       }
-      if (/__import__\s*\(|importlib/.test(args.code)) {
+      if (/__import__\s*\(|importlib/.test(source)) {
         return { ok: false, code: 'bad-input', error: 'run 不允许 __import__/importlib 动态导入：白名单只对 import 语句生效，动态导入会绕过它' }
       }
-      const out = await bridge.run(`${PRELUDE}\n${args.code}\n${guard}`, {
+      let wrapped
+      if (scriptFile) {
+        wrapped = `${PRELUDE}
+__name__ = "__main__"
+__file__ = ${JSON.stringify(scriptFile)}
+import sys as __cad_sys
+for __cad_dir in ${JSON.stringify([scriptDir, workspaceDir].filter(Boolean))}:
+    if __cad_dir and __cad_dir not in __cad_sys.path:
+        __cad_sys.path.insert(0, __cad_dir)
+${source}
+${guard}`
+      } else {
+        wrapped = `${PRELUDE}\n${source}\n${guard}`
+      }
+      const out = await bridge.run(wrapped, {
         title: args.title,
         publish: args.publish !== false,
       })
@@ -4301,6 +4754,295 @@ for _n in ("scene", "_shape", "shape", "result"):
       const png = typeof target === 'string' && /\.png$/i.test(target) ? target : svgPath.replace(/\.svg$/i, '.png')
       const out = await rasterizeSvg(svgPath, png, width)
       return out.ok ? { ...out, format: 'png', svg: svgPath } : out
+    },
+  })
+
+  // ---- Shaded 3D render / joint animation (issue #71) ----------------------
+
+  // Python tail that turns `_shapes` into the published-scene shape
+  // ({parts:[{id,verts,tris}], instances:[{name,part,rot,translate}]}) so the
+  // JS rasteriser can draw a single-shape source (STEP/STL/model/code).
+  const RENDER_MESH_TAIL = `
+import json as __json
+__parts = []
+__instances = []
+__k = 0
+for _sh in _shapes:
+    _m = _mesh(_sh)
+    if not _m["verts"] or not _m["tris"]:
+        continue
+    __k += 1
+    _pid = "p%d" % __k
+    try:
+        _vol = round(float(_sh.Volume), 3)
+    except Exception:
+        _vol = 0.0
+    __parts.append({"id": _pid, "verts": _m["verts"], "tris": _m["tris"], "volume": _vol})
+    __instances.append({"name": _pid, "part": _pid, "rot": [1, 0, 0, 0, 1, 0, 0, 0, 1], "translate": [0, 0, 0]})
+__out = {"ok": True, "parts": __parts, "instances": __instances}
+`
+
+  const parseImageSize = (raw) => {
+    if (raw === undefined || raw === null || String(raw).trim() === '') return { width: 720, height: 540 }
+    const m = /^\s*(\d{2,4})\s*[x×X*]\s*(\d{2,4})\s*$/.exec(String(raw))
+    if (!m) throw new ToolFailure('bad-input', `size 格式应为 WxH，例如 "720x540"：${raw}`)
+    return { width: Math.max(16, Math.min(4000, Number(m[1]))), height: Math.max(16, Math.min(4000, Number(m[2]))) }
+  }
+
+  const RENDER_CAMERA_PROPS = {
+    type: 'object',
+    description: 'Camera: azimuth/elevation in degrees, optional distance, look-at target and vertical fov. Omit for the default 3/4 view that fits the geometry; pass the camera returned by cad_studio_render to keep the same view.',
+    properties: {
+      azimuth: { type: 'number', description: 'Degrees around Z (default 45).' },
+      elevation: { type: 'number', description: 'Degrees above the XY plane (default 30).' },
+      distance: { type: 'number', description: 'Camera distance from the target; omit to fit the geometry.' },
+      target: { type: 'array', items: { type: 'number' }, description: 'Look-at point [x,y,z]; default bbox centre.' },
+      fov: { type: 'number', description: 'Vertical field of view in degrees (default 30).' },
+    },
+    additionalProperties: false,
+  }
+
+  // Resolve a geometry source to parts+instances for the rasteriser. An
+  // assembly is solved in JS (assembleScene) — the same numbers the panel
+  // shows; anything else runs the kernel once and meshes `_shapes`.
+  const renderSceneFrom = async (info) => {
+    if (info.meta?.assembly) {
+      const record = findAssembly(info.meta.assembly)
+      const scene = assembleScene(record)
+      return { parts: scene.parts, instances: scene.instances, title: record.title }
+    }
+    const r = await bridge.run(`${PRELUDE}\n${info.py}\n${RENDER_MESH_TAIL}`, {
+      title: 'render',
+      publish: false,
+      publishHint: false,
+    })
+    if (!r.ok) return r
+    return { parts: r.parts || [], instances: r.instances || [], title: info.meta?.title || '' }
+  }
+
+  tool({
+    name: 'cad_studio_render',
+    description: 'Render a shaded 3D PNG of a model document, source file, assembly or FreeCAD Python code. Instances keep their part colours (a palette when unset); a directional light + pinhole camera give a simple 3D look. The default 3/4 view fits the geometry, and the returned camera can be passed to cad_studio_animate to keep the same view. Read-only: never publishes a scene.',
+    parameters: {
+      type: 'object',
+      properties: {
+        ...GEOM_SOURCE_PROPS,
+        camera: RENDER_CAMERA_PROPS,
+        size: { type: 'string', description: 'Image size WxH, e.g. "720x540" (default 720x540).' },
+        output: { type: 'string', description: 'Absolute .png path. Default: a temp file under the data directory.' },
+        colors: { type: 'boolean', description: 'Use part colours (default true). false = uniform grey.' },
+        overwrite: { type: 'boolean', description: 'Overwrite output if it exists (default false).' },
+      },
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          image: { type: 'string' },
+          width: { type: 'number' },
+          height: { type: 'number' },
+          triangles: { type: 'number' },
+          bytes: { type: 'number' },
+          camera: {
+            type: 'object',
+            properties: {
+              azimuth: { type: 'number' },
+              elevation: { type: 'number' },
+              distance: { type: 'number' },
+              target: { type: 'array', items: { type: 'number' } },
+              fov: { type: 'number' },
+              position: { type: 'array', items: { type: 'number' } },
+            },
+          },
+          published: { type: 'boolean' },
+        },
+      },
+      render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
+    },
+    execute: async (args) => {
+      const size = parseImageSize(args.size)
+      const srcInfo = await srcFrom({ source: args.source, code: args.code, model: args.model, assembly: args.assembly })
+      if (!srcInfo) return fail('bad-input', '给一个几何来源：source / code / model / assembly')
+      if (srcInfo.error) return failFrom(srcInfo)
+      const geo = await renderSceneFrom(srcInfo)
+      if (!geo) return fail('bad-input', '没有可渲染的几何')
+      if (geo.error) return failFrom(geo)
+      const rendered = renderGeometry(geo.parts, geo.instances, {
+        width: size.width,
+        height: size.height,
+        camera: args.camera,
+        colors: args.colors,
+      })
+      if (!rendered) return fail('bad-input', '没有可渲染的三角形：几何为空（检查 source / model / assembly）')
+      const png = encodePng(rendered.rgb, rendered.width, rendered.height)
+      let outPath
+      if (typeof args.output === 'string' && args.output.trim()) {
+        outPath = resolve(args.output.trim())
+        if (!/\.png$/i.test(outPath)) return fail('bad-input', `render 的 output 必须是 .png 文件：${args.output}`, '用 .png 扩展名，或省略 output 用临时文件')
+        if (existsSync(outPath) && args.overwrite !== true) return fail('conflict', `目标文件已存在：${outPath}`, '加 overwrite:true 覆盖，或换一个 output', { candidates: [outPath] })
+      } else {
+        outPath = join(tmpdir(), `cad-render-${process.pid}-${Date.now()}.png`)
+      }
+      mkdirSync(dirname(outPath), { recursive: true })
+      writeFileSync(outPath, png)
+      return {
+        ok: true,
+        image: outPath,
+        width: rendered.width,
+        height: rendered.height,
+        triangles: rendered.triangles,
+        bytes: png.length,
+        camera: rendered.camera,
+        published: false,
+      }
+    },
+  })
+
+  tool({
+    name: 'cad_studio_animate',
+    description: 'Animate an assembly joint: step through `steps` poses from `from` to `to` (degrees for revolute, mm for linear), render each pose with the shaded 3D renderer and write a looping GIF (and optionally the per-frame PNGs). Use `joint` (one id) or `joints` ([{id,from,to}]) to drive one or several joints; omit both to animate every joint. Read-only: never publishes a scene.',
+    parameters: {
+      type: 'object',
+      properties: {
+        assembly: { type: 'string', description: 'Assembly id (asm-3) or its unique title.' },
+        joint: { type: 'string', description: 'Joint id to animate. Default: every joint of the assembly.' },
+        joints: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: { id: { type: 'string', description: 'Joint id.' }, from: { type: 'number', description: 'Start value (degrees for revolute, mm for linear).' }, to: { type: 'number', description: 'End value (degrees for revolute, mm for linear).' } },
+            required: ['id'],
+            additionalProperties: false,
+          },
+          description: 'Several joints to animate together, each with its own from/to.',
+        },
+        from: { type: 'number', description: 'Start value for the single `joint` (degrees or mm). Default: joint min.' },
+        to: { type: 'number', description: 'End value for the single `joint`. Default: joint max.' },
+        steps: { type: 'number', description: 'Number of frames (default 24, min 2, max 240).' },
+        camera: RENDER_CAMERA_PROPS,
+        size: { type: 'string', description: 'Frame size WxH, e.g. "720x540" (default 720x540).' },
+        gif: { type: 'string', description: 'Absolute .gif output path. Default: a temp file under the data directory.' },
+        frames: { type: 'string', description: 'Optional directory: also write frame-000.png ... for every pose.' },
+        fps: { type: 'number', description: 'GIF frame rate (default 12).' },
+        colors: { type: 'boolean', description: 'Use part colours (default true).' },
+        overwrite: { type: 'boolean', description: 'Overwrite gif/frames if they exist (default false).' },
+      },
+      required: ['assembly'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          gif: { type: 'string' },
+          frames: { type: 'number' },
+          steps: { type: 'number' },
+          width: { type: 'number' },
+          height: { type: 'number' },
+          triangles: { type: 'number' },
+          delayCs: { type: 'number' },
+          camera: { type: 'object' },
+          published: { type: 'boolean' },
+        },
+      },
+      render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
+    },
+    execute: async (args) => {
+      const steps = Math.max(2, Math.min(240, Math.round(Number(args.steps) || 24)))
+      const size = parseImageSize(args.size)
+      await bridge.hydrateAssemblies()
+      let record
+      try {
+        record = findAssembly(args.assembly)
+      } catch (error) {
+        return failOf(error)
+      }
+      if (record.incomplete) {
+        const d = record.incompleteDetail ?? {}
+        return fail('assembly_incomplete', `装配 ${record.id} 上次重建不完整（${d.wanted ?? '?'} → ${d.placed ?? '?'} 个实例），先用 cad_studio_assembly {assembly:"${record.id}"} 重建补齐`)
+      }
+      const all = record.joints || []
+      if (!all.length) return fail('bad-input', `装配 ${record.id} 没有关节：先用 cad_studio_joint 声明一个关节`, undefined, { available: [] })
+      const clampTo = (joint, value) => Math.min(joint.max, Math.max(joint.min, value))
+      const plan = []
+      if (Array.isArray(args.joints) && args.joints.length) {
+        for (const spec of args.joints) {
+          const j = all.find((x) => x.id === spec.id)
+          if (!j) return fail('bad-input', `装配里没有这个关节：${spec.id}`, undefined, { available: all.map((x) => x.id) })
+          const from = Number.isFinite(Number(spec.from)) ? Number(spec.from) : j.min
+          const to = Number.isFinite(Number(spec.to)) ? Number(spec.to) : j.max
+          plan.push({ joint: j, from: clampTo(j, from), to: clampTo(j, to) })
+        }
+      } else {
+        const targets = typeof args.joint === 'string' && args.joint.trim()
+          ? all.filter((j) => j.id === args.joint.trim())
+          : all
+        if (!targets.length) return fail('bad-input', `装配里没有这个关节：${args.joint}`, undefined, { available: all.map((x) => x.id) })
+        for (const j of targets) {
+          const from = Number.isFinite(Number(args.from)) ? Number(args.from) : j.min
+          const to = Number.isFinite(Number(args.to)) ? Number(args.to) : j.max
+          plan.push({ joint: j, from: clampTo(j, from), to: clampTo(j, to) })
+        }
+      }
+      const fps = Math.max(1, Math.min(60, Number(args.fps) || 12))
+      const delayCs = Math.max(2, Math.round(100 / fps))
+      let gifPath
+      if (typeof args.gif === 'string' && args.gif.trim()) {
+        gifPath = resolve(args.gif.trim())
+        if (!/\.gif$/i.test(gifPath)) return fail('bad-input', `animate 的 gif 必须是 .gif 文件：${args.gif}`, '用 .gif 扩展名，或省略 gif 用临时文件')
+        if (existsSync(gifPath) && args.overwrite !== true) return fail('conflict', `目标文件已存在：${gifPath}`, '加 overwrite:true 覆盖，或换一个 gif', { candidates: [gifPath] })
+      } else {
+        gifPath = join(tmpdir(), `cad-animate-${process.pid}-${Date.now()}.gif`)
+      }
+      const frameDir = typeof args.frames === 'string' && args.frames.trim() ? resolve(args.frames.trim()) : null
+      if (frameDir && existsSync(join(frameDir, 'frame-000.png')) && args.overwrite !== true) {
+        return fail('conflict', `帧目录里已有 frame-000.png：${frameDir}`, '加 overwrite:true 覆盖，或换一个 frames 目录', { candidates: [join(frameDir, 'frame-000.png')] })
+      }
+      const frames = []
+      let frozenCamera = null
+      let triangles = 0
+      for (let k = 0; k < steps; k += 1) {
+        const t = k / (steps - 1)
+        const rec = { ...record, joints: record.joints.map((j) => ({ ...j })) }
+        for (const p of plan) {
+          const target = rec.joints.find((x) => x.id === p.joint.id)
+          if (target) target.value = p.from + (p.to - p.from) * t
+        }
+        const scene = assembleScene(rec)
+        const rendered = renderGeometry(scene.parts, scene.instances, {
+          width: size.width,
+          height: size.height,
+          camera: frozenCamera ?? args.camera,
+          colors: args.colors,
+        })
+        if (!rendered) return fail('bad-input', '没有可渲染的三角形：装配没有几何')
+        if (!frozenCamera) frozenCamera = rendered.camera
+        triangles = rendered.triangles
+        if (frameDir) {
+          const fp = join(frameDir, `frame-${String(k).padStart(3, '0')}.png`)
+          mkdirSync(dirname(fp), { recursive: true })
+          writeFileSync(fp, encodePng(rendered.rgb, rendered.width, rendered.height))
+        }
+        frames.push(gifIndex(rendered.rgb, rendered.width, rendered.height))
+      }
+      mkdirSync(dirname(gifPath), { recursive: true })
+      writeFileSync(gifPath, encodeGif(frames, size.width, size.height, delayCs))
+      return {
+        ok: true,
+        gif: gifPath,
+        frames: frameDir ? steps : 0,
+        steps,
+        width: size.width,
+        height: size.height,
+        triangles,
+        delayCs,
+        camera: frozenCamera,
+        published: false,
+        ...(frameDir ? { frameDir } : {}),
+      }
     },
   })
 

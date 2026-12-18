@@ -1,3 +1,16 @@
+## 0.50.0
+
+按 2026-12-18 的 #70 复测四条与 #71 功能请求：
+
+- **`cad_studio_render`**（#71 ①）：把模型/来源/装配渲成着色 PNG（`camera{azimuth,elevation,distance,target,fov}`、`size:"720x540"`，默认自动取景不裁切），装配按实例颜色着色；纯 JS 软渲染 + 手写 PNG 编码，不依赖浏览器。
+- **`cad_studio_animate`**（#71 ①）：驱动关节（revolute/linear/cylindrical/planar）出逐帧 PNG 与循环 GIF（`joint`/`from`/`to`/`steps`/`fps`/`frames`/`gif`；GIF 手写 LZW，240×180、8 帧、loop 0，frame-000 与 frame-003 实际不同）。
+- **`cad_studio_run` 支持 `script`**（#71 ②）：传工作区相对/绝对 `.py` 路径，自动把脚本目录加入 `sys.path`、允许 `sys`/`os` 与同级 `.py` 导入、`__name__ == "__main__"` 可判断；内联 `code` 的模块白名单不变（`sys`/`os` 仍 `bad-input`）；脚本缺失 `file_missing` 带 `candidates`。
+- **`env.stateLegacy` 清零**（#70 ②）：`_persist()` 写入带 `schemaVersion` 的 state.json 后把 `stateLegacy` 置 false；旧格式读入时仍报 true。
+- **`doctor` 文本与结果补齐**（#70 ③）：`renderDoctor` 增加 `queue: N waiting, M running · <tool> <ms>` 与 `state: schemaVersion N` 行；返回对象带 `runningSession`/`schemaVersion`/`stateLegacy`。
+- **装配球标避让**（#70 ④）：`py/sheet.py` 球标按四侧候选、视图标签与尺寸文字包围盒都算障碍、引线交叉数为 0 时优先，圆与文字/几何间距 ≥ r+1.2mm。
+- **npm 包文件**（#70 ①）：`package.json` 的 `files` 加入 `LICENSE` 与 `docs`，README 的相对链接目标都在 tarball 里；README 同步 `render`/`animate`/`run script` 说明与 672 条回归基线。
+- 回归：661 → **672** 断言全过（新增 11 条：#70 四项、球标避让/交叉、render 尺寸与颜色数、animate 帧与闭环、run script/缺失/内联拒绝）；dsh-dev 容器同套 harness 复验。
+
 ## 0.49.0
 
 按 2026-12-18 的两个 issue（#68 三条复测缺陷 + #66 的 5/6 后续项）：

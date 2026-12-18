@@ -3254,7 +3254,7 @@ for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [di
     tools: { register: (d) => { reg.set(d.name, d); return () => {} } } }
   apply(c, { modelsDir: join(TMPROOT, 'schema-models') })
 
-  const assemTools = ['export', 'sheet', 'measure', 'check', 'unfold', 'mesh', 'section', 'drive', 'mate', 'explode', 'assembly']
+  const assemTools = ['export', 'sheet', 'measure', 'check', 'unfold', 'mesh', 'section', 'drive', 'mate', 'explode', 'assembly', 'render', 'animate']
   const missing = assemTools.filter((t) => !Object.keys(reg.get('cad_studio_' + t)?.parameters?.properties ?? {}).includes('assembly'))
   ok('assembly is accepted wherever the implementation takes it', missing.length === 0, missing.join(' '))
 
@@ -3484,6 +3484,161 @@ for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [di
   ok('doctor exposes queue/running/elapsedMs', docOut.ready === true && typeof docOut.queue === 'number'
     && typeof docOut.running === 'number' && typeof docOut.elapsedMs === 'number',
     JSON.stringify({ queue: docOut.queue, running: docOut.running, elapsedMs: docOut.elapsedMs }))
+}
+
+// ---- 8s. #70 (4 items) + #71 (render / animate / run script) ---------------
+{
+  const local = new Map()
+  const c = { logger: ctx.logger, effect: (fn) => fn(), get: () => undefined, webServer: { register: () => () => {} },
+    tools: { register: (d) => { local.set(d.name, d); return () => {} } } }
+  apply(c, { modelsDir: join(TMPROOT, 'schema-models'), dataDir: DATA_DIR })
+  const callL = async (name, args, exec) => {
+    const def = local.get('cad_studio_' + name)
+    if (!def) throw new Error('tool not registered: ' + name)
+    return await def.execute(args ?? {}, exec)
+  }
+
+  // #70 item 1: the npm tarball carries every relative link target of README
+  {
+    const pkg = JSON.parse(readFileSync(join(PLUGIN_DIR, 'package.json'), 'utf8'))
+    const readme = readFileSync(join(PLUGIN_DIR, 'README.md'), 'utf8')
+    const links = [...new Set([...readme.matchAll(/\]\((?!https?:|#|mailto:)([^)\s#]+)/g)].map((m) => m[1]))]
+    const filesList = pkg.files || []
+    const covered = (p) => filesList.some((f) => f === p || (f.endsWith('/*') ? p.startsWith(f.slice(0, -1)) : p.startsWith(f.replace(/\/$/, '') + '/')))
+    const missing = links.filter((p) => !existsSync(join(PLUGIN_DIR, p)) || !covered(p))
+    ok('package files: every README relative link target is packed', links.length > 0 && missing.length === 0, missing.join(' ') || links.join(' '))
+  }
+
+  // #70 item 2: legacy state.json -> env reports legacy=true, first write clears it
+  {
+    const { execFileSync } = await import('node:child_process')
+    const raw = execFileSync(process.execPath, [join(HERE, 'journal-worker.mjs'), 'legacy-state'], {
+      encoding: 'utf8', env: { ...process.env, CAD_STUDIO_DATA_DIR: join(TMPROOT, 'legacy-state'), TMPDIR: TMPROOT },
+    })
+    const res = JSON.parse(raw.trim().split('\n').pop() || '{}')
+    ok('stateLegacy: a legacy state.json reports true, then the first write clears it',
+      res.before === true && res.writeOk === true && res.after === false, JSON.stringify(res).slice(0, 200))
+  }
+
+  // #70 item 3: doctor's text (what a person reads) carries queue + schema state
+  {
+    const doc = await callL('doctor', {})
+    const text = local.get('cad_studio_doctor').output.render({}, doc).map((p) => p.text ?? '').join('\n')
+    ok('doctor text: queue line and state line reach the rendered text',
+      /queue: \d+ waiting, \d+ running/.test(text) && /state: schemaVersion \d+/.test(text),
+      text.split('\n').slice(-3).join(' | '))
+    ok('doctor result: runningSession/schemaVersion/stateLegacy are exposed',
+      typeof doc.runningSession === 'string' && typeof doc.schemaVersion === 'number' && typeof doc.stateLegacy === 'boolean',
+      JSON.stringify({ runningSession: doc.runningSession, schemaVersion: doc.schemaVersion, stateLegacy: doc.stateLegacy }))
+  }
+
+  // #70 item 4: balloons clear the view labels and dimension texts, and no two leaders cross
+  {
+    const svgPath = join(TMPROOT, 'harness_bom_70.svg')
+    const res = await callL('sheet', { assembly: 'harness_issue5_asm', target: svgPath, size: 'A4', materials: { blk: '6061-T6' }, overwrite: true })
+    const svg = res.ok ? readFileSync(svgPath, 'utf8') : ''
+    const balloons = [...svg.matchAll(/<g data-bom-ref="(\d+)"[^>]*><path d="M ([-\d.]+) ([-\d.]+) L ([-\d.]+) ([-\d.]+)"\/><circle cx="([-\d.]+)" cy="([-\d.]+)" r="([-\d.]+)"/g)]
+      .map((m) => ({ no: Number(m[1]), x1: Number(m[2]), y1: Number(m[3]), x2: Number(m[4]), y2: Number(m[5]), x: Number(m[6]), y: Number(m[7]), r: Number(m[8]) }))
+    const rects = []
+    for (const cell of res.layout ?? []) {
+      const tw = 3.0 * 3 + 1.0
+      rects.push({ x: cell.x + cell.w / 2 - tw / 2, y: cell.y - 6.0, w: tw, h: 4.2 })
+      const d = (res.dimensions ?? []).find((x) => x.view === cell.view)
+      if (d) {
+        const dw = 0.62 * 3.2 * String(Number(d.width_mm).toFixed(2)).length + 1.0
+        rects.push({ x: cell.x + cell.w / 2 - dw / 2, y: cell.y + cell.h + 9.0 + 4.2 - 3.2, w: dw, h: 4.2 })
+        const dh = 0.62 * 3.2 * String(Number(d.height_mm).toFixed(2)).length + 1.0
+        rects.push({ x: cell.x + cell.w + 9.0 + 7.0 - 2.0, y: cell.y + cell.h / 2 - dh / 2, w: 4.0, h: dh })
+      }
+    }
+    const distToRect = (x, y, r) => {
+      const cx = Math.min(Math.max(x, r.x), r.x + r.w)
+      const cy = Math.min(Math.max(y, r.y), r.y + r.h)
+      return Math.hypot(x - cx, y - cy)
+    }
+    const clearText = balloons.every((b) => rects.every((r) => distToRect(b.x, b.y, r) >= b.r + 0.4))
+    ok('sheet: balloons clear view labels and dimension text', balloons.length > 0 && rects.length > 0 && clearText,
+      `${balloons.length} balloons, ${rects.length} text rects`)
+    const cross = (a, b, c2, d) => {
+      const o = (p, q, r) => (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x)
+      const o1 = o(a, b, c2), o2 = o(a, b, d), o3 = o(c2, d, a), o4 = o(c2, d, b)
+      return o1 * o2 < -1e-9 && o3 * o4 < -1e-9
+    }
+    let crossings = 0
+    for (let i = 0; i < balloons.length; i += 1) {
+      for (let j = i + 1; j < balloons.length; j += 1) {
+        const a = balloons[i], b = balloons[j]
+        if (cross({ x: a.x1, y: a.y1 }, { x: a.x2, y: a.y2 }, { x: b.x1, y: b.y1 }, { x: b.x2, y: b.y2 })) crossings += 1
+      }
+    }
+    ok('sheet: no two balloon leaders cross', balloons.length > 0 && crossings === 0, `crossings=${crossings}`)
+  }
+
+  // #71: render (shaded PNG, distinct colours) + animate (GIF frames change) + run script
+  {
+    const partA = join(TMPROOT, 'r70-gold.step')
+    const partB = join(TMPROOT, 'r70-black.step')
+    await callL('run', { code: `import Part\nPart.makeBox(20, 10, 10).exportStep(${JSON.stringify(partA)})`, publish: false, check: [partA] })
+    await callL('run', { code: `import Part\nPart.makeBox(6, 6, 30).exportStep(${JSON.stringify(partB)})`, publish: false, check: [partB] })
+    await callL('assembly', {
+      title: 'r71-asm', parts: [{ name: 'beak', path: partA, color: [0.86, 0.72, 0.52] }, { name: 'tyre', path: partB, color: [0.1, 0.1, 0.1] }],
+      instances: [{ name: 'beak1', part: 'beak', at: [0, 0, 0] }, { name: 'tyre1', part: 'tyre', at: [10, 0, 10] }],
+      joints: [{ id: 'crank', instance: 'tyre1', type: 'revolute', axis: [0, 1, 0], origin: [13, 0, 25], value: 0, min: 0, max: 360 }],
+    })
+    const pngPath = join(TMPROOT, 'r71.png')
+    const ren = await callL('render', { assembly: 'r71-asm', output: pngPath, size: '400x300' })
+    const png = ren.ok ? readFileSync(pngPath) : Buffer.alloc(0)
+    let colours = 0
+    if (png.length > 8) {
+      const { inflateSync } = await import('node:zlib')
+      const idat = []
+      for (let p = 8; p + 8 <= png.length;) {
+        const len = png.readUInt32BE(p), type = png.toString('ascii', p + 4, p + 8)
+        if (type === 'IDAT') idat.push(png.subarray(p + 8, p + 8 + len))
+        p += 12 + len
+      }
+      const raw = inflateSync(Buffer.concat(idat))
+      const w = ren.width, h = ren.height
+      const seen = new Map()
+      for (let y = 0; y < h; y += 1) {
+        const row = y * (w * 3 + 1) + 1
+        for (let x = 0; x < w; x += 1) {
+          const k = `${raw[row + x * 3]},${raw[row + x * 3 + 1]},${raw[row + x * 3 + 2]}`
+          seen.set(k, (seen.get(k) ?? 0) + 1)
+        }
+      }
+      colours = [...seen.values()].filter((n) => n > 60).length
+    }
+    ok('render: shaded PNG with the right size and distinct part colours',
+      ren.ok === true && png.subarray(0, 8).toString('hex') === '89504e470d0a1a0a' && png.readUInt32BE(16) === 400 && png.readUInt32BE(20) === 300
+      && ren.triangles > 0 && colours >= 3, JSON.stringify({ ok: ren.ok, tri: ren.triangles, colours, bytes: png.length }))
+
+    const gifPath = join(TMPROOT, 'r71.gif')
+    const framesDir = join(TMPROOT, 'r71-frames')
+    const anim = await callL('animate', { assembly: 'r71-asm', joint: 'crank', from: 0, to: 360, steps: 8, gif: gifPath, frames: framesDir, size: '240x180', overwrite: true })
+    const gif = anim.ok ? readFileSync(gifPath) : Buffer.alloc(0)
+    const f0 = readFileSync(join(framesDir, 'frame-000.png'))
+    const f3 = readFileSync(join(framesDir, 'frame-003.png'))
+    ok('animate: looping GIF + per-frame PNGs, and the poses actually move',
+      anim.ok === true && gif.subarray(0, 6).toString('ascii') === 'GIF89a' && gif.includes(Buffer.from('NETSCAPE2.0'))
+      && anim.steps === 8 && anim.frames === 8 && f0.length > 0 && f3.length > 0 && !f0.equals(f3),
+      JSON.stringify({ ok: anim.ok, steps: anim.steps, frames: anim.frames, bytes: gif.length }))
+
+    // #71 part 2: run a script file with sibling module imports + sys/os
+    const ws = join(TMPROOT, 'r71-ws')
+    mkdirSync(ws, { recursive: true })
+    writeFileSync(join(ws, 'helper.py'), 'import Part\ndef make():\n    return Part.makeBox(10, 20, 30)\n')
+    writeFileSync(join(ws, 'main.py'), 'import os, sys\nfrom helper import make\nos.makedirs(os.path.join(os.path.dirname(__file__), "out"), exist_ok=True)\nscene = make()\n__out = {"ok": True, "vol": round(scene.Volume, 1), "main": __name__, "path": sys.path[0]}\n')
+    const exec = { agent: { session: { header: { cwd: ws } } } }
+    const sr = await callL('run', { script: 'main.py', publish: false }, exec)
+    ok('run script: workspace script runs with sibling imports, sys/os and __name__ == "__main__"',
+      sr.ok === true && sr.vol === 6000 && sr.main === '__main__' && existsSync(join(ws, 'out')),
+      JSON.stringify(sr).slice(0, 200))
+    const missScript = await callL('run', { script: 'missing.py' }, exec)
+    ok('run script: a missing script is file_missing', missScript.ok === false && missScript.code === 'file_missing', JSON.stringify(missScript).slice(0, 120))
+    const inlineOs = await callL('run', { code: 'import os\nscene = Part.makeBox(1, 1, 1)' })
+    ok('run inline: os/sys stay rejected in inline code', inlineOs.ok === false && inlineOs.code === 'bad-input', JSON.stringify(inlineOs).slice(0, 120))
+  }
 }
 
 // #57 resident-worker lifecycle: timeout kills the kernel with a clear error and
