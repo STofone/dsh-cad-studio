@@ -5,6 +5,18 @@
 # only, extra args dropped), so argv positions are not portable.
 import sys, json, traceback, os
 
+# Move C-level fd1 (FreeCAD's banner and OCC/STEP "Statistics on Transfer") to
+# stderr before the first job imports FreeCAD, so job `stdout` carries only the
+# script's own print() (issue #64 item 5). Python's sys.stdout keeps the
+# original fd1 so the marker line still reaches the host.
+if os.name != "nt" or hasattr(os, "dup"):
+    try:
+        _c_stdout_fd = os.dup(1)
+        os.dup2(2, 1)
+        sys.stdout = os.fdopen(_c_stdout_fd, "w", encoding="utf-8", buffering=1)
+    except BaseException:
+        pass
+
 _BEGIN = os.environ.get("CAD_STUDIO_BEGIN", "###CAD_STUDIO_RESULT###")
 _END = os.environ.get("CAD_STUDIO_END", "###CAD_STUDIO_END###")
 

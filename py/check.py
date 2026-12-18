@@ -1,7 +1,7 @@
 _problems = []
 _items = []
 if not _shapes:
-    _problems.append("没有实体：文件里读不出任何 shape")
+    _problems.append("没有实体：%s 里读不出任何 shape" % locals().get("__label", "文件"))
 for _i, _s in enumerate(_shapes):
     _vol = float(_s.Volume or 0.0)
     _shells = list(_s.Shells)

@@ -399,6 +399,38 @@ ok 模型目录: 跟随会话工作区（<cwd>/cad-models）
 - **装配是文件级引用**，没有文件监视器：改了零件要重跑装配才看得到（或开 `follow:true` 让它盯文件）。
 - **STL/OBJ 导入**需要 FreeCAD ≥ 0.21（0.20 缺 `MeshPart.meshToShape`）；DXF 可以读线框。
 
+## 错误码与可执行答案
+
+失败对象统一为 `{ok:false, code, error, hint?}`；`code` 是封闭集合（`TOOL_FAIL_CODES`），`tool()` 包装会把漏标的补成 `internal`。除文字 `error`/`hint` 外，能给出机器可读答案的对象还会带 `allowed` / `available` / `candidates`，调用方不必解析中文。
+
+| code | 何时出现 | 附带的机器可读字段 | 示例 |
+| --- | --- | --- | --- |
+| `bad-input` | 参数缺失/冲突、未知 `action`/`kind`、枚举值不在 `enum` 里（进 Python 前就被拦下）、`target` 缺扩展名或 `mesh` 目标不是 `.stl` | `allowed`（枚举参数的合法值） | `cad_studio_section {source:"a.step", axis:"Q"}` → `bad-input`, `allowed:["X","Y","Z"]`；`cad_studio_mesh {source:"a.step", target:"x.obj"}` |
+| `missing` | 按名字查不到模型文档 / 场景 / 文件夹 / 子对象（`doc show`、`scene get` 等） | — | `cad_studio_doc {action:"show", name:"不存在"}` |
+| `file_missing` | 给了路径但文件不存在（`source`、`from`、`svg`、`deps relink` 目标、装配零件文件等） | `candidates`（同目录近似名 + cwd 文件，最多 8 个） | `cad_studio_check {source:"/tmp/typo.step"}` → `file_missing`, `candidates:[...]` |
+| `unsupported` | 格式不支持：`open` 只读 step/stp/iges/igs/brep/stl；`export` 只写 step/stp/brep/iges/igs/stl（`.obj` 等在此被拒，不会再落进 Python 变成 `kernel_failed`） | `allowed`（导出合法扩展名） | `cad_studio_export {source:"a.step", target:"x.obj"}` → `unsupported`, `allowed:[".step",".stp",".brep",".iges",".igs",".stl"]` |
+| `assembly_not_found` | `assembly=` / `model=asm-*` / `joint`/`mate`/`drive`/`deps` 指向不存在的装配；`assembly` 给了名字但查不到且没提供可新建的 `parts`+`instances` | `available`（现有装配 id 列表） | `cad_studio_joint {assembly:"asm-nope"}` → `assembly_not_found`, `available:["asm-7",...]` |
+| `assembly_incomplete` | 装配重建少放了实例，或导出时装配记录缺来源文件/零件文件不可读 | — | 重建结果 `incomplete:true` 后再 `export` |
+| `scene_model` | 场景内容不是可建模的模型（模型文档里没有可发布的几何） | — | — |
+| `no_browser` | `cad_studio_preview` 找不到 msedge/chrome/chromium（或浏览器没产出截图）；设 `CAD_STUDIO_BROWSER` 或安装浏览器重试 | — | `cad_studio_preview {source:"a.step"}` |
+| `kernel_failed` | FreeCAD 内核执行失败/超时/脚本抛异常/读不出实体；也用于 `check` 的 `ok:false` 场景 | `stderr`/`traceback`/`timedOut`/`line` | `cad_studio_run {code:"raise ValueError('boom')"}` |
+| `conflict` | 写冲突、参数合并/替换锚点歧义（`none`/`multiple`）、无可撤销操作等 | — | `cad_studio_doc {action:"patch", find:"x"}` 命中多处 |
+| `internal` | 未归类异常（兜底）；出现即应提 issue 并带调用参数 | — | — |
+
+**自检入口**：`cad_studio_selftest {}` 真跑一遍内核/常驻内核复用（pid 一致）/measure/check/关节求解/干涉判断/sheet 渲染/preview 渲染，返回 `{ok, version, workerPid, cases:[{name, pass, skipped?, detail, ms}], failed}`——报 bug 或升级后先贴这张表；`doctor` 查环境，`selftest` 查功能。
+
+**输出 schema**：每个工具的 `output.schema` 列稳定字段并统一带失败字段（`code`/`error`/`hint`/`allowed`/`available`/`candidates`/`stderr`/`stdout`/`traceback`/`timedOut`/`warn`/`warnings`）；schema 的 `description` 明确标了 `partial`（其余字段见 render 文本或对应工具的返回说明）。`measure` 与 `check` 已覆盖真实返回字段（`bounds`/`size`/`centroid`/`faces`/`edges`/`density_g_cm3`/`mass_g`/`distance`；`checked`/`solids[]` 的 valid/closed/thinWalls 等）。
+
+## Agent 调用约定（一页纸）
+
+- **先选来源**：8 个几何工具（export / sheet / measure / check / unfold / mesh / preview / section）共用 `source`（模型文件路径）/ `code`（FreeCAD Python，绑 `scene` 或 `export_shapes`）/ `model`（保存的模型文档名/标题或 `asm-*`）/ `assembly`（装配 id 或标题）四选一；同时给两个 → `bad-input`。装配不必先手动 hydrate，工具会在 `assembly_not_found` 前自动加载。
+- **模型文档用 `doc`**：`action:list/create/update/patch/show/delete/...`；改单个常量优先 `patch` 而不是整段 `update`；`update` 合并 `params`（`null` 删除一个键）；`features` 是特征图，`script` 是自由脚本。
+- **装配流程**：`assembly`（`parts:[{name,path}]`, `instances:[{name,part,at|rot|pivot}]`, `joints`, `mate`）→ `joint`/`mate` 声明 → `drive` 驱动 → `explode`；`deps` 管来源文件；`assembly` 传已有 id/标题是原地重建，`assembly:"new"` 才新建副本。
+- **出图**：`sheet` 出 SVG（`size: A4|A3|A2`、`projection: first|third`、`views`、`frame`、`dims`、`bom`、`holes`、`scale`、`materials`），需要看结果用 `preview` 渲 PNG；`source` 不存在先看 `file_missing` 的 `candidates`，别拼路径重试。
+- **失败按 `code` 分支**：枚举错看 `allowed`，装配错看 `available`，路径错看 `candidates`；不要匹配中文文案，也不要换参数盲试。
+- **自检**：工具报错先 `cad_studio_selftest {}`（功能）与 `cad_studio_doctor {}`（环境），把 JSON 贴进 issue 能直接定位阶段。
+- **常见坑**：`run` 默认发布绑定的 `scene`（只看数传 `publish:false`）；`export`/`mesh`/`sheet`/`unfold` 需要绝对路径且扩展名正确；`source` 只读 step/stp/iges/igs/brep/stl；STL 导入需要 FreeCAD ≥ 0.21；`assembly` 重建时省略 `parts`/`instances` 会沿用上次记录。
+
 ## 接口约定与踩过的坑
 
 - **导出只走 `cad_studio_export`**。在 `cad_studio_run` 里直接 `Part.export([compound], path)` 会写出一个 1.6 KB 的 STEP 壳子，读回来是空形状，而脚本本身不报错。要么用 `cad_studio_export`，要么给 `cad_studio_run` 传 `check: ["/path/out.step"]`——它会在跑完后把这个文件读回来，回报 `{bytes, solids, volume, valid}`，壳子会显示 `valid:false`。

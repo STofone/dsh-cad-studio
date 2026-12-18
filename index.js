@@ -396,6 +396,18 @@ function probeBinary(configured, platform = process.platform, env = process.env)
 const BEGIN = '###CAD_STUDIO_RESULT###'
 const END = '###CAD_STUDIO_END###'
 
+/**
+ * FreeCAD writes its startup banner and OCC/STEP "Statistics on Transfer"
+ * straight to C-level fd1. Redirect fd1 to fd2 at the very top of every job so
+ * `stdout` carries only the script's own print() (issue #64 item 5); Python's
+ * sys.stdout is rebound to the original fd first.
+ */
+const STDOUT_REDIRECT = `import os as __cad_os, sys as __cad_sys
+__cad_fd = __cad_os.dup(1)
+__cad_os.dup2(2, 1)
+__cad_sys.stdout = __cad_os.fdopen(__cad_fd, "w", encoding="utf-8", buffering=1)
+`
+
 /** File types FreeCAD's Part.read understands (extension decides the importer). */
 const SUPPORTED_FILE_EXTS = ['step', 'stp', 'iges', 'igs', 'brep', 'stl']
 
@@ -412,18 +424,60 @@ const TOOL_FAIL_CODES = new Set([
   'unavailable', 'no_browser', 'scene_model', 'assembly_not_found', 'assembly_incomplete', 'internal',
 ])
 class ToolFailure extends Error {
-  constructor(code, message, hint) { super(message); this.code = code; this.hint = hint }
+  constructor(code, message, hint, extra) {
+    super(message)
+    this.code = code
+    this.hint = hint
+    // Machine-readable answers on a refusal (issue #66): allowed / available /
+    // candidates ride next to the message so a model does not have to parse it.
+    this.extra = extra && typeof extra === 'object' ? extra : undefined
+  }
 }
-const fail = (code, error, hint) => {
+const fail = (code, error, hint, extra) => {
   if (!TOOL_FAIL_CODES.has(code)) throw new Error(`unknown tool failure code: ${code}`)
-  return { ok: false, code, error, ...(hint ? { hint } : {}) }
+  return { ok: false, code, error, ...(hint ? { hint } : {}), ...(extra && typeof extra === 'object' ? extra : {}) }
 }
-const refuse = (code, message, hint) => { throw new ToolFailure(code, message, hint) }
+const refuse = (code, message, hint, extra) => { throw new ToolFailure(code, message, hint, extra) }
 const codeOf = (error, fallback = 'internal') => (error && TOOL_FAIL_CODES.has(error.code) ? error.code : fallback)
 const failOf = (error) => {
   const code = codeOf(error)
   const message = error && error.message !== undefined ? String(error.message) : String(error)
-  return fail(code, message, error && error.hint)
+  return fail(code, message, error && error.hint, error && error.extra)
+}
+
+// JSON Schema `enum` declared on the parameters is enforced here too: the host
+// does not guarantee validation before dispatch (issue #64: axis:"Q" reached
+// Python and surfaced as a KeyError). Case is folded for string enums
+// (`A4`/`a4`, `first`/`First`) and the canonical spelling is what the tool sees.
+const enumViolation = (definition, args) => {
+  const props = definition?.parameters?.properties ?? {}
+  const walk = (schema, value, name, top) => {
+    if (!schema || value === undefined || value === null) return null
+    if (Array.isArray(schema.enum)) {
+      const hit = schema.enum.find((e) => String(e).toLowerCase() === String(value).toLowerCase())
+      if (hit === undefined) return { param: name, allowed: schema.enum, got: value }
+      return top && hit !== value ? { param: name, allowed: schema.enum, value: hit } : null
+    }
+    if (schema.type === 'array' && Array.isArray(value) && schema.items) {
+      for (let i = 0; i < value.length; i += 1) {
+        const hit = walk(schema.items, value[i], `${name}[${i}]`, top)
+        if (hit) return hit
+      }
+    }
+    if (schema.type === 'object' && schema.properties && typeof value === 'object') {
+      for (const [k, s] of Object.entries(schema.properties)) {
+        const hit = walk(s, value[k], `${name}.${k}`, false)
+        if (hit) return hit
+      }
+    }
+    return null
+  }
+  for (const [key, schema] of Object.entries(props)) {
+    const hit = walk(schema, args?.[key], key, true)
+    if (hit && hit.got !== undefined) return hit
+    if (hit && hit.value !== undefined && hit.value !== args?.[key]) return hit
+  }
+  return null
 }
 
 // Shared parameter definitions: one object, spread into every tool that takes
@@ -435,9 +489,9 @@ const GEOM_SOURCE_PROPS = {
   model: { type: 'string', description: 'A saved model document (name or title), an assembly name, or a one-shot build scene keyed model:<name>.' },
 }
 const SHEET_OPTION_PROPS = {
-  size: { type: 'string', description: 'Sheet size: A4, A3 or A2 (landscape). Default A3.' },
-  projection: { type: 'string', description: 'first (GB/ISO, default) or third (ASME).' },
-  views: { type: 'array', items: { type: 'string' }, description: 'Subset of ["front","top","right"]. Default all three.' },
+  size: { type: 'string', enum: ['A4', 'A3', 'A2'], description: 'Sheet size: A4, A3 or A2 (landscape). Default A3.' },
+  projection: { type: 'string', enum: ['first', 'third'], description: 'first (GB/ISO, default) or third (ASME).' },
+  views: { type: 'array', items: { type: 'string', enum: ['front', 'top', 'right'] }, description: 'Subset of ["front","top","right"]. Default all three.' },
   scale: { type: 'number', description: 'Drawing scale factor, e.g. 0.5 for 1:2. Omit to fit the sheet.' },
   title: { type: 'string', description: 'Part name for the title block. Defaults to the model/assembly name or the source file name.' },
   number: { type: 'string', description: 'Drawing number for the title block.' },
@@ -485,6 +539,68 @@ function hintForException(message) {
     return `Import 无法识别该文件格式，确认是 ${SUPPORTED_FILE_EXTS.map((e) => `.${e}`).join(' / ')} 之一。`
   }
   return undefined
+}
+
+/** Nearby files a caller probably meant (issue #66 item 2: `candidates` on file_missing). */
+function fileCandidates(path) {
+  const out = []
+  const push = (p) => { if (p && !out.includes(p)) out.push(p) }
+  try {
+    const abs = String(path ?? '')
+    const dir = dirname(abs) || '.'
+    const base = basename(abs)
+    const stem = base.replace(/\.[^.]+$/, '').toLowerCase()
+    const ext = extOfRaw(abs)
+    const entries = existsSync(dir) ? readdirSync(dir, { withFileTypes: true }).filter((e) => e.isFile()).map((e) => e.name) : []
+    const sameExt = ext ? entries.filter((f) => f.toLowerCase().endsWith(`.${ext}`)) : []
+    const rank = (f) => {
+      const low = f.toLowerCase()
+      const s = low.replace(/\.[^.]+$/, '')
+      if (low === base.toLowerCase()) return 3
+      if (stem && (s.startsWith(stem) || stem.startsWith(s))) return 2
+      if (stem.length > 2 && (s.includes(stem) || stem.includes(s))) return 1
+      if (ext && low.endsWith(`.${ext}`)) return 0.5
+      return 0
+    }
+    const ranked = [...new Set([...sameExt, ...entries])].map((f) => ({ f, r: rank(f) })).filter((x) => x.r > 0)
+      .sort((a, b) => b.r - a.r || a.f.localeCompare(b.f))
+    for (const { f } of ranked) { if (out.length >= 8) break; push(join(dir, f)) }
+    if (out.length < 8) {
+      for (const e of readdirSync(process.cwd(), { withFileTypes: true })) {
+        if (out.length >= 8) break
+        if (e.isFile() && e.name.toLowerCase() !== base.toLowerCase()) push(join(process.cwd(), e.name))
+      }
+    }
+  } catch {}
+  return out.slice(0, 8)
+}
+const extOfRaw = (p) => (/\.[A-Za-z0-9]+$/.exec(p ?? '')?.[0].slice(1).toLowerCase() ?? '')
+
+/**
+ * FreeCAD writes its startup banner and OCC/STEP "Statistics on Transfer"
+ * blocks straight to the C-level stdout/stderr (issue #64 item 5). After the
+ * worker redirects fd1 to fd2 those blocks land on stderr; strip them so a
+ * result's `stdout`/`stderr` only carries what the script printed or the real
+ * failure message.
+ */
+function stripKernelNoise(text) {
+  const clean = String(text ?? '').replace(/\x1b\[[0-9;]*m/g, '')
+  const out = []
+  let banner = false
+  for (const raw of clean.split(/\r?\n/)) {
+    const line = raw
+    if (/^FreeCAD \d/.test(line)) { banner = true; continue }
+    if (banner) {
+      if (line.trim() === '') { banner = false }
+      continue
+    }
+    if (line.trim() === '') continue
+    if (/^\(c\) Juergen|^FreeCAD is free|^FreeCAD wouldn't be/.test(line)) continue
+    if (/^[ \t]*[#*]+[ \t]*$/.test(line) || /^  #####/.test(line) || /^[ \t]*# .*#/.test(line)) continue
+    if (/Statistics on Transfer|Transfer Mode|Transferring Shape|WorkSession|Step File Name/.test(line)) continue
+    out.push(line)
+  }
+  return out.join('\n')
 }
 
 /**
@@ -2468,9 +2584,16 @@ class FreeCadBridge {
     const dir = await mkdtemp(join(tmpdir(), 'cad-studio-'))
     const script = join(dir, 'job.py')
     await writeFile(script, wrapped, 'utf8')
+    // Launch through a tiny shim (issue #64 item 5): the shim moves C-level fd1
+    // to stderr before FreeCAD initialises, while job.py keeps its own line
+    // numbers for tracebacks.
+    const launcher = join(dir, 'run.py')
+    await writeFile(launcher, `${STDOUT_REDIRECT}__cad_target = ${JSON.stringify(script)}
+exec(compile(open(__cad_target, encoding="utf-8").read(), __cad_target, "exec"), {"__name__": "__main__"})
+`, 'utf8')
     try {
       return await new Promise((resolvePromise) => {
-        const child = spawn(bin, [script], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, PYTHONUNBUFFERED: '1' } })
+        const child = spawn(bin, [launcher], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, PYTHONUNBUFFERED: '1' } })
         let out = ''
         let err = ''
         let timedOut = false
@@ -2546,13 +2669,14 @@ print("${BEGIN}" + __json.dumps(_safe(_payload)) + "${END}", flush=True)\n`
     {
       const stdoutStart = result.out.indexOf(BEGIN)
       // Everything before the marker is the script's own print() output: a
-      // diagnostic channel that used to be dropped on the floor.
-      const printed = (stdoutStart > 0 ? result.out.slice(0, stdoutStart) : '').trim()
+      // diagnostic channel that used to be dropped on the floor. Kernel noise
+      // (FreeCAD banner / STEP statistics) is filtered out (#64 item 5).
+      const printed = stripKernelNoise(stdoutStart > 0 ? result.out.slice(0, stdoutStart) : '').trim()
       const marker = result.out.indexOf(BEGIN)
       if (marker < 0) {
-        const rawErr = result.err.slice(-4000)
+        const rawErr = stripKernelNoise(result.err.slice(-4000))
         const message = freecadException(rawErr)
-        const failure = { ok: false, code: 'kernel_failed', stderr: rawErr.trim(), stdout: result.out.slice(-4000), exitCode: result.rc }
+        const failure = { ok: false, code: 'kernel_failed', stderr: rawErr.trim(), stdout: stripKernelNoise(result.out.slice(-4000)), exitCode: result.rc }
         if (result.timedOut) {
           // We killed it; whatever the dying kernel printed to stderr is noise.
           failure.timedOut = true
@@ -2610,7 +2734,7 @@ print("${BEGIN}" + __json.dumps(_safe(_payload)) + "${END}", flush=True)\n`
       if (!clean.published && publishHint && !clean.hint) {
         clean.hint = 'nothing published: bind the shape you want shown to a `scene` variable (or __out["scene"])'
       }
-      const errTail = result.err.slice(-2000)
+      const errTail = stripKernelNoise(result.err.slice(-2000))
       if (errTail) clean.stderr = errTail
       else if (typeof clean.traceback === 'string' && clean.traceback) clean.stderr = clean.traceback
       else delete clean.stderr
@@ -2782,7 +2906,7 @@ export function apply(ctx, config) {
         hint: `cad_studio_open 只读 ${SUPPORTED_FILE_EXTS.map((e) => `.${e}`).join(' / ')}；换一个格式，或先用 FreeCAD 转出 STEP。`,
       }
     }
-    if (!existsSync(path)) return { ok: false, code: 'file_missing', error: `没有这个文件：${path}` }
+    if (!existsSync(path)) return fail('file_missing', `没有这个文件：${path}`, undefined, { candidates: fileCandidates(path) })
     // FreeCAD 0.20's Part.read handles BREP/IGES/STEP but NOT STL — mesh formats
     // go through the Mesh module. Mixing them up is exactly what produced
     // "Unknown extension" on a .stl click.
@@ -2857,8 +2981,41 @@ __out = {
     const id = exec?.agent?.session?.id ?? exec?.agent?.session?.header?.id ?? ''
     return typeof id === 'string' ? id : ''
   }
+  // Output schemas declared by each tool are the stable field set, not the
+  // exhaustive one (issue #66 item 3): every schema gets the shared failure
+  // fields and an explicit "partial" note so a model does not read a missing
+  // key as "impossible". Success-only extras are documented in the render.
+  const OUT_FAIL_PROPS = {
+    ok: { type: 'boolean' },
+    code: { type: 'string' },
+    error: { type: 'string' },
+    hint: { type: 'string' },
+    allowed: { type: 'array' },
+    available: { type: 'array', items: { type: 'string' } },
+    candidates: { type: 'array', items: { type: 'string' } },
+    stderr: { type: 'string' },
+    stdout: { type: 'string' },
+    traceback: { type: 'string' },
+    timedOut: { type: 'boolean' },
+    warn: { type: 'string' },
+    warnings: { type: 'array' },
+  }
+  const declaredOutput = (definition) => {
+    const out = definition.output
+    if (!out || !out.schema || typeof out.schema !== 'object') return out
+    const schema = out.schema
+    return {
+      ...out,
+      schema: {
+        ...schema,
+        description: schema.description || 'partial：列出的字段是稳定字段；失败对象另带 code/error/hint（有时 allowed/available/candidates），更多字段见 render 文本。',
+        properties: { ...OUT_FAIL_PROPS, ...(schema.properties ?? {}) },
+      },
+    }
+  }
   const tool = (definition) => ctx.effect(() => ctx.tools.register({
     ...definition,
+    output: declaredOutput(definition),
     execute: async (args, exec) => {
       const session = sessionOf(exec)
       bridge.currentSession = session
@@ -2867,7 +3024,25 @@ __out = {
       bridge.running = (bridge.running || 0) + 1
       bridge.runningSession = session
       try {
-        const out = await definition.execute(args, exec)
+        // Reject an out-of-enum argument before it reaches Python: the model
+        // gets bad-input + allowed[], not a KeyError from the kernel (#64).
+        let useArgs = args
+        for (let guard = 0; guard < 16; guard += 1) {
+          const bad = enumViolation(definition, useArgs)
+          if (!bad) break
+          if (bad.got !== undefined) {
+            return fail('bad-input', `${bad.param} 必须是 ${bad.allowed.join(' / ')}（收到 ${JSON.stringify(bad.got)}）`, undefined, { allowed: bad.allowed })
+          }
+          const next = { ...(useArgs ?? {}) }
+          const m = /^(.+)\[(\d+)\]$/.exec(bad.param)
+          if (m) {
+            if (Array.isArray(next[m[1]])) { const arr = [...next[m[1]]]; arr[Number(m[2])] = bad.value; next[m[1]] = arr }
+          } else {
+            next[bad.param] = bad.value
+          }
+          useArgs = next
+        }
+        const out = await definition.execute(useArgs, exec)
         if (out && typeof out === 'object' && out.ok === false && !TOOL_FAIL_CODES.has(out.code)) {
           return { ...out, code: 'internal' }
         }
@@ -2897,6 +3072,117 @@ __out = {
       const rows = bridge.listSceneRows()
       const base = bridge.status()
       return { ...base, scenes: rows.length, latest: (bridge.latest && bridge.latest.id) || (rows[0] && rows[0].id) || '' }
+    },
+  })
+
+  tool({
+    name: 'cad_studio_selftest',
+    description: 'Smoke-test the whole plugin end to end on this machine and return one report: FreeCAD kernel reachable, resident worker reused (same pid), box measure, check, joint solve, interference, sheet render, preview render. Use this first when a tool call fails or after installing/upgrading — it names the broken stage instead of leaving you to guess. Every case is a real call, not a hard-coded value.',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          version: { type: 'string' },
+          workerPid: { type: 'number' },
+          cases: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, pass: { type: 'boolean' }, skipped: { type: 'boolean' }, detail: { type: 'string' }, ms: { type: 'number' } } } },
+          failed: { type: 'number' },
+        },
+      },
+      render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
+    },
+    execute: async () => {
+      let version = ''
+      try { version = JSON.parse(readFileSync(join(PLUGIN_DIR, 'package.json'), 'utf8')).version || '' } catch {}
+      const cases = []
+      const runCase = async (name, fn) => {
+        const t0 = Date.now()
+        try {
+          const r = await fn()
+          cases.push({ name, pass: Boolean(r && r.pass), ...(r?.skipped ? { skipped: true } : {}), detail: String(r?.detail ?? ''), ms: Date.now() - t0 })
+        } catch (error) {
+          cases.push({ name, pass: false, detail: String(error?.message ?? error), ms: Date.now() - t0 })
+        }
+      }
+      const status = bridge.status()
+      await runCase('kernel', async () => ({ pass: status.available === true, detail: status.binary || status.error || '' }))
+      let workerPid = 0
+      const codeSrc = async (code) => {
+        const info = await srcFrom({ code })
+        if (!info?.py) throw new Error(info?.error || 'source did not resolve to Python')
+        return info.py
+      }
+      await runCase('worker.reuse', async () => {
+        const probe = `${PRELUDE}\nimport os\n__out = {"ok": True, "pid": os.getpid()}\n`
+        const a = await bridge.run(probe, { publish: false, publishHint: false, title: 'selftest' })
+        const b = await bridge.run(probe, { publish: false, publishHint: false, title: 'selftest' })
+        workerPid = Number(a?.pid) || 0
+        return { pass: Boolean(a?.ok && b?.ok && workerPid > 0 && Number(b?.pid) === workerPid), detail: `pid ${a?.pid ?? '?'} → ${b?.pid ?? '?'}${a?.error ? ` ${a.error}` : ''}` }
+      })
+      const boxSrc = await codeSrc('import Part\nscene = Part.makeBox(20, 30, 40)\n')
+      await runCase('measure', async () => {
+        const r = await bridge.run(pyScript('measure.py', boxSrc, ['__rho = 0', '__pair = False', '__from = None', '__to = None']), { title: 'selftest measure', publish: false, publishHint: false })
+        return { pass: r?.ok === true && Math.abs(Number(r.volume) - 24000) < 0.01, detail: `volume ${r?.volume}${r?.error ? ` ${r.error}` : ''}` }
+      })
+      await runCase('check', async () => {
+        const r = await bridge.run(pyScript('check.py', boxSrc, ['__wall = 0', '__floor = 0.001', '__label = "selftest"']), { title: 'selftest check', publish: false, publishHint: false })
+        return { pass: r?.ok === true && Array.isArray(r.problems) && r.problems.length === 0, detail: (r?.problems || []).join('; ') || 'no problems' }
+      })
+      await runCase('joint', async () => {
+        const solved = assembleScene({
+          id: 'selftest', title: 'selftest', center: [0, 0, 0], explode: 0,
+          parts: [{ id: 'p', verts: [0, 0, 0, 10, 0, 0, 0, 10, 0, 0, 0, 10], tris: [0, 1, 2] }],
+          base: [
+            { name: 'a', part: 'p', rot: [1, 0, 0, 0, 1, 0, 0, 0, 1], translate: [0, 0, 0], center: [0, 0, 0] },
+            { name: 'b', part: 'p', rot: [1, 0, 0, 0, 1, 0, 0, 0, 1], translate: [10, 0, 0], center: [10, 0, 0] },
+          ],
+          joints: [{ id: 'slide', instance: 'b', type: 'linear', axis: [1, 0, 0], value: 5 }],
+          mates: [],
+        })
+        const b = solved.instances.find((i) => i.name === 'b')
+        return { pass: Math.abs(Number(b?.translate?.[0]) - 15) < 1e-6, detail: `b.x=${b?.translate?.[0]}` }
+      })
+      let caseDir = ''
+      await runCase('interference', async () => {
+        caseDir = await mkdtemp(join(tmpdir(), 'cad-selftest-'))
+        const a = join(caseDir, 'a.step')
+        const b = join(caseDir, 'b.step')
+        const src = await codeSrc('import Part\nscene = Part.makeBox(20, 20, 20)\n')
+        const ra = await writeShapeFile(a, src)
+        const rb = await writeShapeFile(b, src)
+        if (!ra?.ok || !rb?.ok) return { pass: false, detail: `export failed: ${ra?.error || rb?.error || ''}` }
+        const py = assemblyScript(
+          [{ name: 'a', path: a }, { name: 'b', path: b }],
+          [
+            { name: 'A', part: 'a', m: [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0] },
+            { name: 'B', part: 'b', m: [1, 0, 0, 0, 1, 0, 0, 0, 1, 10, 0, 0] },
+          ],
+          null, true, true,
+        )
+        const r = await bridge.run(py, { title: 'selftest interference', publish: false, publishHint: false })
+        return { pass: r?.ok === true && Array.isArray(r.interference) && r.interference.length > 0, detail: `${(r?.interference || []).length} overlapping pair(s)${r?.error ? ` ${r.error}` : ''}` }
+      })
+      await runCase('sheet.render', async () => {
+        if (!caseDir) caseDir = await mkdtemp(join(tmpdir(), 'cad-selftest-'))
+        const svg = join(caseDir, 'selftest.svg')
+        const r = await sheetToolDef.execute({ code: 'import Part\nscene = Part.makeBox(10, 10, 10)\n', target: svg, size: 'A4', title: 'selftest' }, {})
+        return { pass: r?.ok === true && existsSync(svg) && statSync(svg).size > 0, detail: `scale ${r?.scale ?? '?'}${r?.error ? ` ${r.error}` : ''}` }
+      })
+      await runCase('preview.render', async () => {
+        if (!findBrowser()) return { pass: true, skipped: true, detail: 'no browser installed (no_browser is expected)' }
+        if (!caseDir) caseDir = await mkdtemp(join(tmpdir(), 'cad-selftest-'))
+        const svg = join(caseDir, 'selftest.svg')
+        if (!existsSync(svg)) {
+          const s = await sheetToolDef.execute({ code: 'import Part\nscene = Part.makeBox(10, 10, 10)\n', target: svg, size: 'A4', title: 'selftest' }, {})
+          if (!s?.ok) return { pass: false, detail: `sheet failed: ${s?.error || ''}` }
+        }
+        const png = join(caseDir, 'selftest.png')
+        const r = await rasterizeSvg(svg, png, 400)
+        return { pass: r?.ok === true && existsSync(png) && statSync(png).size > 0, detail: `${r?.width}×${r?.height}${r?.error ? ` ${r.error}` : ''}` }
+      })
+      const failed = cases.filter((c) => !c.pass).length
+      return { ok: failed === 0, version, workerPid, cases, failed }
     },
   })
 
@@ -3318,7 +3604,9 @@ if not _shapes:
   const srcFrom = async ({ source, code, model, assembly }) => {
     const provided = [source, code, model, assembly].filter((v) => (typeof v === 'string' ? v.trim() !== '' : v != null && v !== ''))
     if (provided.length > 1) return { error: '只能给一个几何来源（source / model / assembly / code 四选一）', code: 'bad-input' }
-    if (typeof source === 'string' && source.trim() && !existsSync(source)) return { error: `没有这个文件：${source}`, code: 'file_missing' }
+    if (typeof source === 'string' && source.trim() && !existsSync(source)) {
+      return { error: `没有这个文件：${source}`, code: 'file_missing', candidates: fileCandidates(source) }
+    }
     const explicit = String(assembly ?? '').trim()
     const looksLikeAssembly = typeof model === 'string' && /^asm-\d+$/i.test(model.trim())
     if (explicit || looksLikeAssembly) {
@@ -3332,10 +3620,11 @@ if not _shapes:
         record = findAssembly(want)
       } catch (error) {
         // findAssembly() throws its human message; keep the same text but tag
-        // it so prompts/tests can branch without matching Chinese (#42).
-        return { error: String(error?.message ?? error), code: 'assembly_not_found' }
+        // it so prompts/tests can branch without matching Chinese (#42), and
+        // forward its machine-readable extras (available[]).
+        return { error: String(error?.message ?? error), code: 'assembly_not_found', ...(error?.extra ?? {}) }
       }
-      if (!record) return { error: `没有这个装配：${want}`, code: 'assembly_not_found' }
+      if (!record) return { error: `没有这个装配：${want}`, code: 'assembly_not_found', available: [...bridge.assemblies.keys()] }
       if (record.incomplete) {
         const d = record.incompleteDetail ?? {}
         return {
@@ -3386,7 +3675,10 @@ for _n in ("scene", "_shape", "shape", "result"):
 
   // Machine-readable failure: the message is for the model, `code` is for the
   // prompt/tests (issue #42 asked for doc_not_found/scene_model/file_missing…).
-  const failFrom = (srcInfo) => fail(srcInfo.code ?? 'kernel_failed', srcInfo.error)
+  const failFrom = (srcInfo) => {
+    const { error, code, hint, ...extra } = srcInfo
+    return fail(code ?? 'kernel_failed', error, hint, extra)
+  }
 
   const writeShapeFile = (target, src, opts = {}) => {
     const minVolume = Number.isFinite(opts.minVolume) && opts.minVolume > 0 ? Number(opts.minVolume) : 0
@@ -3425,7 +3717,15 @@ for _n in ("scene", "_shape", "shape", "result"):
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
     execute: async ({ target, source, code, model, assembly, minVolume, alsoStl, unify, check }) => {
-      if (!target || extOf(target) === '') return { ok: false, code: 'bad-input', error: 'target must be an absolute path with an extension' }
+      if (!target || extOf(target) === '') {
+        return { ok: false, code: 'bad-input', error: `target 需要带扩展名（${SUPPORTED_FILE_EXTS.map((e) => `.${e}`).join(' / ')}）` }
+      }
+      // The writer only knows these formats; rejecting an unknown extension
+      // here turns "unsupported export format" into the closed `unsupported`
+      // code instead of a kernel_failed traceback (#64 item 1).
+      if (!SUPPORTED_FILE_EXTS.includes(extOf(target))) {
+        return fail('unsupported', `不支持的导出格式：.${extOf(target)}`, SUPPORTED_HINT, { allowed: SUPPORTED_FILE_EXTS.map((e) => `.${e}`) })
+      }
       const givenSources = [source, code, model, assembly].filter((v) => typeof v === 'string' && v.trim() !== '')
       if (givenSources.length > 1) return { ok: false, code: 'bad-input', error: '只能给一个几何来源（source / model / assembly / code 四选一）' }
       const docFile = typeof model === 'string' && model
@@ -3558,7 +3858,13 @@ for _n in ("scene", "_shape", "shape", "result"):
       additionalProperties: false,
     },
     output: {
-      schema: { type: 'object', properties: { ok: { type: 'boolean' }, volume: { type: 'number' }, area: { type: 'number' } } },
+      schema: { type: 'object', properties: {
+        ok: { type: 'boolean' }, volume: { type: 'number' }, area: { type: 'number' },
+        bounds: { type: 'object', properties: { x: { type: 'array', items: { type: 'number' } }, y: { type: 'array', items: { type: 'number' } }, z: { type: 'array', items: { type: 'number' } } } },
+        size: { type: 'array', items: { type: 'number' } }, centroid: { type: 'array', items: { type: 'number' } },
+        faces: { type: 'number' }, edges: { type: 'number' },
+        density_g_cm3: { type: 'number' }, mass_g: { type: 'number' }, distance: { type: 'number' },
+      } },
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
     execute: async ({ source, code, model, assembly, from, to, density }) => {
@@ -3592,7 +3898,16 @@ for _n in ("scene", "_shape", "shape", "result"):
       additionalProperties: false,
     },
     output: {
-      schema: { type: 'object', properties: { ok: { type: 'boolean' }, problems: { type: 'array', items: { type: 'string' } } } },
+      schema: { type: 'object', properties: {
+        ok: { type: 'boolean' }, checked: { type: 'number' }, volume: { type: 'number' },
+        problems: { type: 'array', items: { type: 'string' } },
+        solids: { type: 'array', items: { type: 'object', properties: {
+          index: { type: 'number' }, type: { type: 'string' }, nonManifoldEdges: { type: 'number' },
+          boundaryEdges: { type: 'number' }, volume: { type: 'number' }, area: { type: 'number' },
+          solids: { type: 'number' }, shells: { type: 'number' }, faces: { type: 'number' }, edges: { type: 'number' },
+          valid: { type: 'boolean' }, closed: { type: 'boolean' }, thinWalls: { type: 'array', items: { type: 'number' } },
+        } } },
+      } },
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
     execute: async ({ source, code, model, assembly, minVolume, minWall }) => {
@@ -3603,12 +3918,19 @@ for _n in ("scene", "_shape", "shape", "result"):
       if (!srcInfo) return { ok: false, code: 'bad-input', error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
       if (srcInfo.error) return failFrom(srcInfo)
       const src = srcInfo.py
+      // The "没有实体" message used to always say 文件 even when the caller
+      // passed code= or an assembly; name what was actually inspected (#64).
+      const label = String(source ?? '').trim() ? `文件 ${source}`
+        : String(model ?? '').trim() ? `模型「${model}」`
+        : String(assembly ?? '').trim() ? `装配「${assembly}」`
+        : 'code'
       // Volume 0 with ShapeType "Solid" is a real failure mode on this kernel
       // (lofting two faces, revolving about an axis perpendicular to the profile),
       // so a file that opens and has faces can still be unprintable. Say it here.
       const py = pyScript('check.py', src, [
   `__wall = ${JSON.stringify(wall)}`,
   `__floor = ${JSON.stringify(floor)}`,
+  `__label = ${JSON.stringify(label)}`,
 ])
       return bridge.run(py, { title: 'check', publish: false, publishHint: false })
     },
@@ -3697,6 +4019,7 @@ for _n in ("scene", "_shape", "shape", "result"):
     execute: async ({ source, code, model, assembly, target, deflection, angular, targetSize, fillHoles, repair, quiet }) => {
       if (!source && !code && !model && !assembly) return { ok: false, code: 'bad-input', error: 'pass source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
       if (!target) return { ok: false, code: 'bad-input', error: 'target 是必填的：STL 写到哪里' }
+      if (extOf(target) !== 'stl') return { ok: false, code: 'bad-input', error: `target 必须是 .stl 文件（收到：${target}）`, allowed: ['.stl'] }
       const defl = Number.isFinite(deflection) ? Number(deflection) : 0.2
       const ang = Number.isFinite(angular) ? Number(angular) : 0.5
       const size = Number.isInteger(targetSize) && targetSize > 0 ? targetSize : 0
@@ -3816,7 +4139,7 @@ for _n in ("scene", "_shape", "shape", "result"):
         ...SHEET_OPTION_PROPS,
         svg: { type: 'string', description: 'An existing sheet/drawing SVG to rasterise. Omit to render a sheet from source/model/assembly first.' },
         target: { type: 'string', description: 'Absolute .png output path. Default: next to the SVG.' },
-        format: { type: 'string', description: 'png (default) or svg (just returns the SVG path).' },
+        format: { type: 'string', enum: ['png', 'svg'], description: 'png (default) or svg (just returns the SVG path).' },
         width: { type: 'number', description: 'Image width in px, default 1200 (cap 4000). Height follows the sheet aspect.' },
       },
       additionalProperties: false,
@@ -3828,7 +4151,7 @@ for _n in ("scene", "_shape", "shape", "result"):
     execute: async ({ svg, source, code, model, assembly, target, format, width, size, title, number, material, materials, scale, projection, views, frame, dims, bom, holes, dxf }) => {
       const want = String(format ?? 'png').toLowerCase()
       let svgPath = typeof svg === 'string' && svg ? svg : null
-      if (svgPath && !existsSync(svgPath)) return { ok: false, code: 'file_missing', error: `没有这张 SVG：${svgPath}` }
+      if (svgPath && !existsSync(svgPath)) return fail('file_missing', `没有这张 SVG：${svgPath}`, undefined, { candidates: fileCandidates(svgPath) })
       const altSources = [source, code, model, assembly].filter((v) => typeof v === 'string' && v.trim() !== '')
       if (svgPath && altSources.length) return { ok: false, code: 'bad-input', error: '给 svg 就不要再给 source / code / model / assembly' }
       if (altSources.length > 1) return { ok: false, code: 'bad-input', error: '只能给一个几何来源（source / code / model / assembly 四选一）' }
@@ -4059,18 +4382,32 @@ for _n in ("scene", "_shape", "shape", "result"):
       let reusedBy = ''
       let sameTitle = []
       const wantsNew = String(assembly ?? '').trim().toLowerCase() === 'new'
-      if (assembly && /^asm-\d+$/.test(String(assembly))) {
-        try { reuse = await bridge.loadAssembly(String(assembly)) } catch {}
-        if (!reuse) return { ok: false, code: 'assembly_not_found', error: `没有这个装配：${assembly}` }
-      } else if (!wantsNew && typeof assembly === 'string' && assembly.trim()) {
-        // A title here used to always mint a new record: re-running a build to
-        // refresh the geometry piled up asm-8/9/11 sharing one title, and the
-        // caller believed it had refreshed the one on screen. Rebuild in place
-        // instead; `assembly:'new'` asks for a second copy on purpose.
-        sameTitle = await bridge.findAssembliesByTitle(assembly)
-        const live = sameTitle.find((record) => bridge.scenes.has(record.sceneId))
-        reuse = live ?? sameTitle[0] ?? null
-        if (reuse) reusedBy = 'title'
+      const asmArg = typeof assembly === 'string' ? assembly.trim() : ''
+      if (asmArg && !wantsNew) {
+        if (/^asm-/i.test(asmArg)) {
+          try { reuse = await bridge.loadAssembly(asmArg) } catch {}
+          if (!reuse) {
+            await bridge.hydrateAssemblies().catch(() => {})
+            const available = [...bridge.assemblies.keys()]
+            return fail('assembly_not_found', `没有这个装配：${asmArg}（可用 ${available.join(', ') || '（无）'}）`, '用 cad_studio_deps {action:"list"} 看现有装配；新建装配请省略 assembly 或传 "new"', { available })
+          }
+        } else {
+          // A title here used to always mint a new record: re-running a build to
+          // refresh the geometry piled up asm-8/9/11 sharing one title, and the
+          // caller believed it had refreshed the one on screen. Rebuild in place
+          // instead; `assembly:'new'` asks for a second copy on purpose.
+          sameTitle = await bridge.findAssembliesByTitle(asmArg)
+          const live = sameTitle.find((record) => bridge.scenes.has(record.sceneId))
+          reuse = live ?? sameTitle[0] ?? null
+          if (reuse) reusedBy = 'title'
+          else if ((!Array.isArray(parts) || !parts.length) && (!Array.isArray(instances) || !instances.length)) {
+            // Unknown name with no geometry to build from: this was never a new
+            // assembly, the caller is asking about one that is not there (#64).
+            await bridge.hydrateAssemblies().catch(() => {})
+            const available = [...bridge.assemblies.keys()]
+            return fail('assembly_not_found', `没有这个装配：${asmArg}（可用 ${available.join(', ') || '（无）'}）`, '用 cad_studio_deps {action:"list"} 看现有装配；新建装配请省略 assembly 或传 "new"', { available })
+          }
+        }
       }
       // Omitting them on a rebuild means "the same build as last time".
       const specParts = reuse?.spec?.parts ?? null
@@ -4227,12 +4564,14 @@ for _n in ("scene", "_shape", "shape", "result"):
     if (key && bridge.assemblies.has(key)) return bridge.assemblies.get(key)
     // Convenience: a unique title, or the newest assembly when none is given.
     const all = [...bridge.assemblies.values()]
+    const ids = all.map((a) => a.id)
     if (key) {
       const byTitle = all.filter((a) => a.title === key)
       if (byTitle.length === 1) return byTitle[0]
-      throw new ToolFailure('assembly_not_found', `没有这个装配：${key}（可用 ${all.map((a) => a.id).join(', ') || '（无）'}）`)
+      const available = byTitle.length ? byTitle.map((a) => a.id) : ids
+      throw new ToolFailure('assembly_not_found', `没有这个装配：${key}（可用 ${ids.join(', ') || '（无）'}）`, undefined, { available })
     }
-    if (!all.length) throw new ToolFailure('assembly_not_found', '还没有装配：先 cad_studio_assembly 建一个')
+    if (!all.length) throw new ToolFailure('assembly_not_found', '还没有装配：先 cad_studio_assembly 建一个', undefined, { available: [] })
     return all[all.length - 1]
   }
 
@@ -4298,7 +4637,7 @@ for _n in ("scene", "_shape", "shape", "result"):
       if (!next) return { ok: false, code: 'bad-input', error: 'relink 需要 path（新的文件路径）' }
       const idx = record.spec.parts.findIndex((p) => p.name === name)
       if (idx < 0) return { ok: false, code: 'missing', error: `这个装配里没有零件：${name}（有 ${record.spec.parts.map((p) => p.name).join(', ')}）` }
-      if (!existsSync(next)) return { ok: false, code: 'file_missing', error: `文件不存在：${next}` }
+      if (!existsSync(next)) return fail('file_missing', `文件不存在：${next}`, undefined, { candidates: fileCandidates(next) })
       const before = { ...record.spec.parts[idx] }
       const volumeBefore = sceneVolumeOf(record.sceneId)
       record.spec.parts[idx] = { ...before, path: next }
@@ -4358,7 +4697,11 @@ for _n in ("scene", "_shape", "shape", "result"):
         const records = assembly
           ? [(() => { try { return findAssembly(assembly) } catch { return null } })()].filter(Boolean)
           : [...bridge.assemblies.values()]
-        if (!records.length) return { ok: false, code: 'assembly_not_found', error: assembly ? `没有这个装配：${assembly}` : '还没有装配' }
+        if (!records.length) {
+          await bridge.hydrateAssemblies().catch(() => {})
+          const available = [...bridge.assemblies.keys()]
+          return fail('assembly_not_found', assembly ? `没有这个装配：${assembly}（可用 ${available.join(', ') || '（无）'}）` : '还没有装配', '用 cad_studio_assembly 建一个；或 cad_studio_deps {action:"list"} 看现有装配', { available })
+        }
         const models = records.map((r) => {
           const files = specRows(r)
           return {
@@ -4400,7 +4743,7 @@ for _n in ("scene", "_shape", "shape", "result"):
           const name = String(raw?.name ?? '').trim()
           const file = String(raw?.path ?? '').trim()
           if (!name) throw new ToolFailure('bad-input', 'parts 里每一项都要有 name')
-          if (!file || !existsSync(file)) throw new ToolFailure('file_missing', `零件 ${name} 的文件不存在：${file || '(空)'}`)
+          if (!file || !existsSync(file)) throw new ToolFailure('file_missing', `零件 ${name} 的文件不存在：${file || '(空)'}`, undefined, { candidates: file ? fileCandidates(file) : [] })
           return { name, path: file, ...(raw.color !== undefined ? { color: raw.color } : {}) }
         })
         const placed = Array.isArray(instances) && instances.length ? instances : (record.spec?.instances ?? [])

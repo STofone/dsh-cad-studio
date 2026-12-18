@@ -1,3 +1,17 @@
+## 0.48.0
+
+按 2026-12-18 的两个 issue（#64 / #66）把工具契约从「有 code」推进到「模型不解析中文也能走」：
+
+- **枚举参数在进 Python 前拦截**（#64）：`tool()` 包装按参数 schema 的 `enum` 校验（含 `views[]` 数组元素），非法值直接 `bad-input` + `allowed[]`（`section axis:"Q"` → `allowed:["X","Y","Z"]`、`preview size:"A9"`、`sheet projection`/`views`、`preview format`、`joint`/`mate type` 等）；大小写不敏感时折回规范拼写（`size:"a4"` → `A4` 照常出图）。不再让非法枚举落进内核变 `kernel_failed`/空错误。
+- **失败对象带机器可读答案**（#66）：`file_missing` 带 `candidates[]`（同目录近似名 + cwd 文件，≤8 个），覆盖 `source` / `deps relink` / `preview svg` / 装配零件文件；`assembly_not_found` 带 `available[]`（现有装配 id），覆盖 `assembly=` / `model:asm-*` / `joint`/`mate`/`drive`/`deps` / `build` 等入口（装配未 hydrate 时先加载再报）。
+- **`export` / `mesh` 目标扩展名前置校验**：`export` 的 `.obj` 等给 `unsupported` + `allowed`（合法导出扩展名），缺扩展名给 `bad-input`；`mesh` 目标非 `.stl` 给 `bad-input` + `allowed:[".stl"]`；都不再落进内核报 RuntimeError。
+- **`check` 的无实体提示按来源自称**：`code` / `model` / `assembly` / `source`（不再一律说「文件」）。
+- **成功输出不再混入该层噪音**：一次性/常驻内核运行时重定向 fd1→fd2，并过滤 FreeCAD 启动横幅与 `Statistics on Transfer` 行；`export`/`mesh` 的 `stdout` 不再带 `saving......`。
+- **新增 `cad_studio_selftest`**（#66 ①）：真跑 kernel / worker.reuse（两次同 pid）/ measure / check / joint / interference / sheet.render / preview.render，返回 `{ok, version, workerPid, cases[], failed}`，每项带 `ms` 与失败 detail；排障先 `selftest`（功能）+ `doctor`（环境）。
+- **`output.schema` 收口**（#66 ③）：所有工具的 schema `properties` 合并共享失败字段（`ok/code/error/hint/allowed/available/candidates/stderr/stdout/traceback/timedOut/warn/warnings`），`description` 标注 `partial`；`measure` 补齐 `bounds/size/centroid/faces/edges/density_g_cm3/mass_g/distance`，`check` 补齐 `solids[]`（`thinWalls` 等）。
+- **README**（#66 ④）：新增「错误码与可执行答案」表（code→何时出现→附带字段→示例）与「Agent 调用约定」一页纸。
+- 回归：625 → **645** 断言全过（新增 20 条：枚举拦截×6、ext 校验×4、无实体文案、stdout 干净、assembly/deps/joint 的 `available`、`file_missing.candidates`、schema×4、selftest）；dsh-dev 容器同套 harness 复验。
+
 ## 0.47.0
 
 按 2026-12-16 的接口评审（28 个工具的 schema 导出 vs 实际实现）统一了失败通道与参数形状：
