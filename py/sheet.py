@@ -206,13 +206,10 @@ else:
                     _cxx = _bx0 + sum(_cols[:_i]) + _cols[_i] / 2.0
                     _bom.append('<text x="%r" y="%r" font-size="3.0" fill="#111" text-anchor="middle" font-family="sans-serif">%s</text>' % (_cxx, _cyy, _esc(_val)))
 
-        # ---- balloons: clear of geometry, each other, BOM and title block ---
-        # The fixed (+9,-9) mm offset used to land the callout circle on the
-        # part outline in every view (issue #68 item 3). Candidates now start
-        # just outside the view box along a ray through the instance anchor and
-        # move outward until the circle clears every view cell, the BOM table,
-        # the title block and the frame, and stays >= 2r + 2 mm from other
-        # balloons. The leader still starts at the anchor.
+        # ---- balloons: clear of geometry, each other, BOM, labels and text ---
+        # #70 item 4: labels and dimension text are obstacles too; balloons of
+        # one view sit on one side ordered by their anchors, and the side is
+        # chosen by (leader crossings * weight + total leader length).
         if _DRAW_BOM:
             _BR = 2.6
             _BCLEAR = 1.2
@@ -222,6 +219,26 @@ else:
             _forbid.append((_tb_x0, _tb_y0, _TBW, _TBH))
             if _bom:
                 _forbid.append((_bx0, _by0, _BW, _bh))
+            # View labels (font-size 3.0, text-anchor middle, y = _py - 3.0) and
+            # the dimension texts (horizontal under the view, vertical on the
+            # right, rotated 90). Approximate text boxes; a balloon that lands
+            # on one of these was the "球标贴视图标签" complaint.
+            for _v in _wanted:
+                _c = _cells[_v]
+                _px0 = _c[0] + _offx; _py0 = _c[1] + _offy
+                _lab = {"front": "主视图", "top": "俯视图", "right": "右视图"}.get(_v, _v)
+                _tw = 3.0 * max(len(_lab), 1) + 1.0
+                _forbid.append((_px0 + _c[2] / 2.0 - _tw / 2.0, _py0 - 6.0, _tw, 4.2))
+                if _draw_dims and _c[2] > 1e-6 and _c[3] > 1e-6:
+                    _vw0, _vh0 = _views[_v]["ext"]
+                    _wm0 = round(_vw0, 2); _hm0 = round(_vh0, 2)
+                    _yd0 = _py0 + _c[3] + 9.0
+                    _xd0 = _px0 + _c[2] + 9.0
+                    _dw = 0.62 * 3.2 * len(str(_wm0)) + 1.0
+                    _forbid.append((_px0 + _c[2] / 2.0 - _dw / 2.0, _yd0 + 4.2 - 3.2, _dw, 4.2))
+                    _dh = 0.62 * 3.2 * len(str(_hm0)) + 1.0
+                    _forbid.append((_xd0 + 7.0 - 2.0, _py0 + _c[3] / 2.0 - _dh / 2.0, 4.0, _dh))
+            _n_cells = len(_wanted)
             _placed = []
             def _rect_hit(_x, _y, _rect):
                 _rx, _ry, _rw, _rh = _rect
@@ -232,6 +249,34 @@ else:
             def _inside_paper(_x, _y):
                 return (_M + _BR + _BCLEAR <= _x <= _SW - _M - _BR - _BCLEAR and
                         _M + _BR + _BCLEAR <= _y <= _SH - _M - _BR - _BCLEAR)
+            def _free_with(_x, _y, _extra):
+                if not _inside_paper(_x, _y):
+                    return False
+                if any(_rect_hit(_x, _y, _rect) for _rect in _forbid):
+                    return False
+                _all = _placed + _extra
+                return not any(((_x - _px) ** 2 + (_y - _py) ** 2) < (2.0 * _BR + 2.0) ** 2 for _px, _py in _all)
+            def _seg_cross(_a, _b, _c, _d):
+                def _o(_p, _q, _r):
+                    _v = (_q[0] - _p[0]) * (_r[1] - _p[1]) - (_q[1] - _p[1]) * (_r[0] - _p[0])
+                    return 0 if abs(_v) < 1e-9 else (1 if _v > 0 else -1)
+                _o1 = _o(_a, _b, _c); _o2 = _o(_a, _b, _d); _o3 = _o(_c, _d, _a); _o4 = _o(_c, _d, _b)
+                if _o1 * _o2 < 0 and _o3 * _o4 < 0:
+                    return True
+                # collinear overlap (shared endpoints are not crossings)
+                if _o1 == 0 and _o2 == 0:
+                    _t = (max(min(_a[0], _b[0]), min(_c[0], _d[0])), min(max(_a[0], _b[0]), max(_c[0], _d[0])))
+                    _u = (max(min(_a[1], _b[1]), min(_c[1], _d[1])), min(max(_a[1], _b[1]), max(_c[1], _d[1])))
+                    if _t[0] < _t[1] - 1e-9 and _u[0] < _u[1] - 1e-9:
+                        return True
+                return False
+            def _seg_hits_rect(_a, _b, _rect):
+                _rx, _ry, _rw, _rh = _rect
+                if (_rx <= _a[0] <= _rx + _rw and _ry <= _a[1] <= _ry + _rh) or (_rx <= _b[0] <= _rx + _rw and _ry <= _b[1] <= _ry + _rh):
+                    return True
+                _p1 = (_rx, _ry); _p2 = (_rx + _rw, _ry); _p3 = (_rx + _rw, _ry + _rh); _p4 = (_rx, _ry + _rh)
+                return (_seg_cross(_a, _b, _p1, _p2) or _seg_cross(_a, _b, _p2, _p3)
+                        or _seg_cross(_a, _b, _p3, _p4) or _seg_cross(_a, _b, _p4, _p1))
             def _ray_exit(_ax, _ay, _cell, _deg):
                 _px0, _py0, _pw, _ph = _cell
                 _dx = math.cos(math.radians(_deg)); _dy = math.sin(math.radians(_deg))
@@ -242,49 +287,142 @@ else:
                 elif _dy < -1e-9: _ts.append((_py0 - _ay) / _dy)
                 _t = min([_t for _t in _ts if _t > 0] or [0.0])
                 return _t
-            def _free(_x, _y):
-                if not _inside_paper(_x, _y):
-                    return False
-                if any(_rect_hit(_x, _y, _rect) for _rect in _forbid):
-                    return False
-                return not any(((_x - _px) ** 2 + (_y - _py) ** 2) < (2.0 * _BR + 2.0) ** 2 for _px, _py in _placed)
-            def _spot(_ax, _ay, _cell):
-                for _ring in (0.0, 3.0, 6.0, 10.0, 15.0, 22.0, 30.0, 42.0, 58.0):
-                    for _deg in (45.0, 135.0, 225.0, 315.0, 0.0, 90.0, 180.0, 270.0,
-                                 22.5, 67.5, 112.5, 157.5, 202.5, 247.5, 292.5, 337.5):
-                        _rad = _ray_exit(_ax, _ay, _cell, _deg) + _BR + _BCLEAR + 2.0 + _ring
-                        _x = _ax + _rad * math.cos(math.radians(_deg))
-                        _y = _ay + _rad * math.sin(math.radians(_deg))
-                        if _free(_x, _y):
-                            return (_x, _y)
-                # last resort: any free point on a ring around the view box
-                _cx = _cell[0] + _cell[2] / 2.0; _cy = _cell[1] + _cell[3] / 2.0
-                for _ring in (8.0, 16.0, 28.0, 44.0, 64.0):
-                    for _k in range(16):
-                        _deg = 22.5 * _k
-                        _rad = max(_cell[2], _cell[3]) / 2.0 + _BR + _BCLEAR + 2.0 + _ring
-                        _x = _cx + _rad * math.cos(math.radians(_deg))
-                        _y = _cy + _rad * math.sin(math.radians(_deg))
-                        if _free(_x, _y):
-                            return (_x, _y)
-                return (_ax + 9.0, _ay - 9.0)
-            for _v in _wanted:
+            def _anchors_for(_v):
                 _cell = (_cells[_v][0] + _offx, _cells[_v][1] + _offy, _cells[_v][2], _cells[_v][3])
-                _px0, _py0 = _cell[0], _cell[1]
                 _minu = getattr(_bb, _VIEW_MINMAX[_v][0])
                 _maxv = getattr(_bb, _VIEW_MINMAX[_v][1])
+                _list = []
                 for _ins in _INS:
                     _mn, _mx = _ins["min"], _ins["max"]
                     _u = (_mn[0] + _mx[0]) / 2.0 if _v != "right" else (_mn[1] + _mx[1]) / 2.0
                     _w0 = (_mn[2] + _mx[2]) / 2.0 if _v in ("front", "right") else (_mn[1] + _mx[1]) / 2.0
-                    _sx = _px0 + (_u - _minu) * _scale
-                    _sy = _py0 + (_maxv - _w0) * _scale
+                    _sx = _cell[0] + (_u - _minu) * _scale
+                    _sy = _cell[1] + (_maxv - _w0) * _scale
                     _no = 0
                     for _row in _BROWS:
                         if _row["name"] == _ins["part"]:
                             _no = _row["no"]
-                    _bx, _by = _spot(_sx, _sy, _cell)
+                    _list.append((_no, _sx, _sy))
+                return _list
+            def _side_positions(_v, _side, _list):
+                _cell = (_cells[_v][0] + _offx, _cells[_v][1] + _offy, _cells[_v][2], _cells[_v][3])
+                _cx0, _cy0, _cw0, _ch0 = _cell
+                _gap = _BR + _BCLEAR + 2.0
+                _step = 2.0 * _BR + 2.0
+                if _side in ("right", "left"):
+                    _order = sorted(_list, key=lambda _it: (_it[2], _it[1]))
+                    _base = (_cx0 + _cw0 + _gap) if _side == "right" else (_cx0 - _gap)
+                    _des = [max(_cy0 + _BR, min(_cy0 + _ch0 - _BR, _it[2])) for _it in _order]
+                    for _i in range(1, len(_des)):
+                        if _des[_i] < _des[_i - 1] + _step:
+                            _des[_i] = _des[_i - 1] + _step
+                    _lo = _M + _BR + _BCLEAR
+                    _hi = _SH - _M - _BR - _BCLEAR
+                    if _des and _des[-1] > _hi:
+                        _sh = _des[-1] - _hi
+                        _des = [_y - _sh for _y in _des]
+                    if _des and _des[0] < _lo:
+                        _sh = _lo - _des[0]
+                        _des = [_y + _sh for _y in _des]
+                    return _order, [(_base, _y) for _y in _des]
+                _order = sorted(_list, key=lambda _it: (_it[1], _it[2]))
+                _base = (_cy0 + _ch0 + _gap) if _side == "bottom" else (_cy0 - _gap)
+                _des = [max(_cx0 + _BR, min(_cx0 + _cw0 - _BR, _it[1])) for _it in _order]
+                for _i in range(1, len(_des)):
+                    if _des[_i] < _des[_i - 1] + _step:
+                        _des[_i] = _des[_i - 1] + _step
+                _lo = _M + _BR + _BCLEAR
+                _hi = _SW - _M - _BR - _BCLEAR
+                if _des and _des[-1] > _hi:
+                    _sh = _des[-1] - _hi
+                    _des = [_x - _sh for _x in _des]
+                if _des and _des[0] < _lo:
+                    _sh = _lo - _des[0]
+                    _des = [_x + _sh for _x in _des]
+                return _order, [(_x, _base) for _x in _des]
+            def _leader_obstacles(_v):
+                _out = []
+                for _i, _ov in enumerate(_wanted):
+                    if _ov == _v:
+                        continue
+                    _out.append((_cells[_ov][0] + _offx, _cells[_ov][1] + _offy, _cells[_ov][2], _cells[_ov][3]))
+                _out.extend(_forbid[_n_cells:])
+                return _out
+            def _try_side(_v, _side, _list):
+                _order, _pos = _side_positions(_v, _side, _list)
+                _trial = []
+                for _it, (_bx, _by) in zip(_order, _pos):
+                    if _free_with(_bx, _by, _trial):
+                        _trial.append((_bx, _by)); continue
+                    _found = None
+                    for _k in range(1, 90):
+                        _d = _k * 1.5
+                        for _sign in (1, -1):
+                            _nx, _ny = (_bx, _by + _sign * _d) if _side in ("right", "left") else (_bx + _sign * _d, _by)
+                            if _free_with(_nx, _ny, _trial):
+                                _found = (_nx, _ny); break
+                        if _found:
+                            break
+                    if not _found:
+                        _cell = (_cells[_v][0] + _offx, _cells[_v][1] + _offy, _cells[_v][2], _cells[_v][3])
+                        _cxx = _cell[0] + _cell[2] / 2.0; _cyy = _cell[1] + _cell[3] / 2.0
+                        for _ring in (4.0, 10.0, 18.0, 28.0, 40.0, 56.0, 76.0):
+                            for _deg in range(0, 360, 15):
+                                _rad = max(_cell[2], _cell[3]) / 2.0 + _BR + _BCLEAR + _ring
+                                _nx = _cxx + _rad * math.cos(math.radians(_deg))
+                                _ny = _cyy + _rad * math.sin(math.radians(_deg))
+                                if _free_with(_nx, _ny, _trial):
+                                    _found = (_nx, _ny); break
+                            if _found:
+                                break
+                    if not _found:
+                        return None
+                    _trial.append(_found)
+                _segs = [((_it[1], _it[2]), _b) for _it, _b in zip(_order, _trial)]
+                _length = sum(math.hypot(_b[0] - _it[1], _b[1] - _it[2]) for _it, _b in zip(_order, _trial))
+                _cross = 0
+                for _i in range(len(_segs)):
+                    for _j in range(_i + 1, len(_segs)):
+                        if _seg_cross(_segs[_i][0], _segs[_i][1], _segs[_j][0], _segs[_j][1]):
+                            _cross += 1
+                _hits = 0
+                _obs = _leader_obstacles(_v)
+                for _seg in _segs:
+                    for _rect in _obs:
+                        if _seg_hits_rect(_seg[0], _seg[1], _rect):
+                            _hits += 1
+                return (_cross * 500.0 + _hits * 100.0 + _length, _order, _trial)
+            for _v in _wanted:
+                _list = _anchors_for(_v)
+                if not _list:
+                    continue
+                _best = None
+                for _side in ("right", "left", "top", "bottom"):
+                    _cand = _try_side(_v, _side, _list)
+                    if _cand is not None and (_best is None or _cand[0] < _best[0]):
+                        _best = _cand
+                if _best is None:
+                    # last resort: keep the old ring search around the view box
+                    _cell = (_cells[_v][0] + _offx, _cells[_v][1] + _offy, _cells[_v][2], _cells[_v][3])
+                    _cxx = _cell[0] + _cell[2] / 2.0; _cyy = _cell[1] + _cell[3] / 2.0
+                    _order = _list; _trial = []
+                    for _it in _order:
+                        _found = None
+                        for _ring in (4.0, 10.0, 18.0, 28.0, 40.0, 56.0, 76.0):
+                            for _deg in range(0, 360, 15):
+                                _rad = max(_cell[2], _cell[3]) / 2.0 + _BR + _BCLEAR + _ring
+                                _nx = _cxx + _rad * math.cos(math.radians(_deg))
+                                _ny = _cyy + _rad * math.sin(math.radians(_deg))
+                                if _free_with(_nx, _ny, _trial):
+                                    _found = (_nx, _ny); break
+                            if _found:
+                                break
+                        _trial.append(_found or (_it[1] + 9.0, _it[2] - 9.0))
+                else:
+                    _order, _trial = _best[1], _best[2]
+                for _it, (_bx, _by) in zip(_order, _trial):
                     _placed.append((_bx, _by))
+                    _no, _sx, _sy = _it
                     _bal.append('<g data-bom-ref="%d" stroke="#111" fill="none" stroke-width="0.3">'
                                 '<path d="M %r %r L %r %r"/><circle cx="%r" cy="%r" r="2.6"/></g>'
                                 '<text x="%r" y="%r" font-size="3.0" fill="#111" text-anchor="middle" font-family="sans-serif">%d</text>' % (
