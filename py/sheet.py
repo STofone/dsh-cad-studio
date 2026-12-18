@@ -160,31 +160,11 @@ else:
                 _dims_svg.append('<text x="%r" y="%r" font-size="3.2" fill="#111" text-anchor="middle" font-family="sans-serif" transform="rotate(90 %r %r)">%s</text>' % (
                     _xd + 7.0, _py + _h / 2.0, _xd + 7.0, _py + _h / 2.0, _hm))
 
-        # ---- assembly: balloons + BOM table (issue #42) ------------------
+        # ---- assembly: balloons + BOM table (issue #42, #68 item 3) -------
         _INS = globals().get("_INSTS") or []
         _BROWS = globals().get("_BOMROWS") or []
         _DRAW_BOM = bool(__bom) and bool(_BROWS)
         _bal = []
-        if _DRAW_BOM:
-            for _v in _wanted:
-                _px0 = _cells[_v][0] + _offx; _py0 = _cells[_v][1] + _offy
-                _minu = getattr(_bb, _VIEW_MINMAX[_v][0])
-                _maxv = getattr(_bb, _VIEW_MINMAX[_v][1])
-                for _ins in _INS:
-                    _mn, _mx = _ins["min"], _ins["max"]
-                    _u = (_mn[0] + _mx[0]) / 2.0 if _v != "right" else (_mn[1] + _mx[1]) / 2.0
-                    _w0 = (_mn[2] + _mx[2]) / 2.0 if _v in ("front", "right") else (_mn[1] + _mx[1]) / 2.0
-                    _sx = _px0 + (_u - _minu) * _scale
-                    _sy = _py0 + (_maxv - _w0) * _scale
-                    _no = 0
-                    for _row in _BROWS:
-                        if _row["name"] == _ins["part"]:
-                            _no = _row["no"]
-                    _bx = _sx + 9.0; _by = _sy - 9.0
-                    _bal.append('<g data-bom-ref="%d" stroke="#111" fill="none" stroke-width="0.3">'
-                                '<path d="M %r %r L %r %r"/><circle cx="%r" cy="%r" r="2.6"/></g>'
-                                '<text x="%r" y="%r" font-size="3.0" fill="#111" text-anchor="middle" font-family="sans-serif">%d</text>' % (
-                                    _no, _sx, _sy, _bx, _by, _bx, _by, _bx, _by + 1.05, _no))
         _bom = []
         if _DRAW_BOM and _FRAME:
             _BW, _HH, _RH = 132.0, 7.0, 6.0
@@ -225,6 +205,90 @@ else:
                 for _i, _val in enumerate(_vals):
                     _cxx = _bx0 + sum(_cols[:_i]) + _cols[_i] / 2.0
                     _bom.append('<text x="%r" y="%r" font-size="3.0" fill="#111" text-anchor="middle" font-family="sans-serif">%s</text>' % (_cxx, _cyy, _esc(_val)))
+
+        # ---- balloons: clear of geometry, each other, BOM and title block ---
+        # The fixed (+9,-9) mm offset used to land the callout circle on the
+        # part outline in every view (issue #68 item 3). Candidates now start
+        # just outside the view box along a ray through the instance anchor and
+        # move outward until the circle clears every view cell, the BOM table,
+        # the title block and the frame, and stays >= 2r + 2 mm from other
+        # balloons. The leader still starts at the anchor.
+        if _DRAW_BOM:
+            _BR = 2.6
+            _BCLEAR = 1.2
+            _tb_x0 = _SW - _M - _TBW
+            _tb_y0 = _SH - _M - _TBH
+            _forbid = [(_cells[_v][0] + _offx, _cells[_v][1] + _offy, _cells[_v][2], _cells[_v][3]) for _v in _wanted]
+            _forbid.append((_tb_x0, _tb_y0, _TBW, _TBH))
+            if _bom:
+                _forbid.append((_bx0, _by0, _BW, _bh))
+            _placed = []
+            def _rect_hit(_x, _y, _rect):
+                _rx, _ry, _rw, _rh = _rect
+                _cx = min(max(_x, _rx), _rx + _rw)
+                _cy = min(max(_y, _ry), _ry + _rh)
+                _dx = _x - _cx; _dy = _y - _cy
+                return (_dx * _dx + _dy * _dy) < (_BR + _BCLEAR) * (_BR + _BCLEAR)
+            def _inside_paper(_x, _y):
+                return (_M + _BR + _BCLEAR <= _x <= _SW - _M - _BR - _BCLEAR and
+                        _M + _BR + _BCLEAR <= _y <= _SH - _M - _BR - _BCLEAR)
+            def _ray_exit(_ax, _ay, _cell, _deg):
+                _px0, _py0, _pw, _ph = _cell
+                _dx = math.cos(math.radians(_deg)); _dy = math.sin(math.radians(_deg))
+                _ts = []
+                if _dx > 1e-9: _ts.append((_px0 + _pw - _ax) / _dx)
+                elif _dx < -1e-9: _ts.append((_px0 - _ax) / _dx)
+                if _dy > 1e-9: _ts.append((_py0 + _ph - _ay) / _dy)
+                elif _dy < -1e-9: _ts.append((_py0 - _ay) / _dy)
+                _t = min([_t for _t in _ts if _t > 0] or [0.0])
+                return _t
+            def _free(_x, _y):
+                if not _inside_paper(_x, _y):
+                    return False
+                if any(_rect_hit(_x, _y, _rect) for _rect in _forbid):
+                    return False
+                return not any(((_x - _px) ** 2 + (_y - _py) ** 2) < (2.0 * _BR + 2.0) ** 2 for _px, _py in _placed)
+            def _spot(_ax, _ay, _cell):
+                for _ring in (0.0, 3.0, 6.0, 10.0, 15.0, 22.0, 30.0, 42.0, 58.0):
+                    for _deg in (45.0, 135.0, 225.0, 315.0, 0.0, 90.0, 180.0, 270.0,
+                                 22.5, 67.5, 112.5, 157.5, 202.5, 247.5, 292.5, 337.5):
+                        _rad = _ray_exit(_ax, _ay, _cell, _deg) + _BR + _BCLEAR + 2.0 + _ring
+                        _x = _ax + _rad * math.cos(math.radians(_deg))
+                        _y = _ay + _rad * math.sin(math.radians(_deg))
+                        if _free(_x, _y):
+                            return (_x, _y)
+                # last resort: any free point on a ring around the view box
+                _cx = _cell[0] + _cell[2] / 2.0; _cy = _cell[1] + _cell[3] / 2.0
+                for _ring in (8.0, 16.0, 28.0, 44.0, 64.0):
+                    for _k in range(16):
+                        _deg = 22.5 * _k
+                        _rad = max(_cell[2], _cell[3]) / 2.0 + _BR + _BCLEAR + 2.0 + _ring
+                        _x = _cx + _rad * math.cos(math.radians(_deg))
+                        _y = _cy + _rad * math.sin(math.radians(_deg))
+                        if _free(_x, _y):
+                            return (_x, _y)
+                return (_ax + 9.0, _ay - 9.0)
+            for _v in _wanted:
+                _cell = (_cells[_v][0] + _offx, _cells[_v][1] + _offy, _cells[_v][2], _cells[_v][3])
+                _px0, _py0 = _cell[0], _cell[1]
+                _minu = getattr(_bb, _VIEW_MINMAX[_v][0])
+                _maxv = getattr(_bb, _VIEW_MINMAX[_v][1])
+                for _ins in _INS:
+                    _mn, _mx = _ins["min"], _ins["max"]
+                    _u = (_mn[0] + _mx[0]) / 2.0 if _v != "right" else (_mn[1] + _mx[1]) / 2.0
+                    _w0 = (_mn[2] + _mx[2]) / 2.0 if _v in ("front", "right") else (_mn[1] + _mx[1]) / 2.0
+                    _sx = _px0 + (_u - _minu) * _scale
+                    _sy = _py0 + (_maxv - _w0) * _scale
+                    _no = 0
+                    for _row in _BROWS:
+                        if _row["name"] == _ins["part"]:
+                            _no = _row["no"]
+                    _bx, _by = _spot(_sx, _sy, _cell)
+                    _placed.append((_bx, _by))
+                    _bal.append('<g data-bom-ref="%d" stroke="#111" fill="none" stroke-width="0.3">'
+                                '<path d="M %r %r L %r %r"/><circle cx="%r" cy="%r" r="2.6"/></g>'
+                                '<text x="%r" y="%r" font-size="3.0" fill="#111" text-anchor="middle" font-family="sans-serif">%d</text>' % (
+                                    _no, _sx, _sy, _bx, _by, _bx, _by, _bx, _by + 1.05, _no))
 
         # ---- single part: hole centre marks + one callout per diameter -----
         _holes = []
