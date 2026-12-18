@@ -1891,7 +1891,7 @@ endsolid t
 
   // Drift: the file moves on after the build; the listing has to say so.
   await new Promise((r) => setTimeout(r, 1200))
-  await call('cad_studio_export', { target: src, code: 'scene = Part.makeBox(20, 10, 10)' })
+  await call('cad_studio_export', { target: src, code: 'scene = Part.makeBox(20, 10, 10)', overwrite: true })
   const drift = await call('cad_studio_deps', { action: 'list', assembly: first.assembly })
   ok('deps: a part file newer than the build shows up as changed',
     drift.ok === true && drift.changed >= 1 && drift.models[0].changedParts.includes('blk'),
@@ -1920,7 +1920,7 @@ endsolid t
     follow: false,
   })
   await new Promise((r) => setTimeout(r, 1200))
-  await call('cad_studio_export', { target: src, code: 'scene = Part.makeBox(12, 10, 10)' })
+  await call('cad_studio_export', { target: src, code: 'scene = Part.makeBox(12, 10, 10)', overwrite: true })
   const drifted = await call('cad_studio_deps', { action: 'list', assembly: live.assembly })
   ok('deps: the panel can see which part moved on',
     drifted.ok === true && drifted.models[0].changedParts.includes('blk'), JSON.stringify(drifted.models[0].changedParts))
@@ -3384,6 +3384,106 @@ for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [di
     && typeof self.version === 'string' && self.version.length > 0 && Number.isFinite(self.workerPid) && self.workerPid > 0
     && ['kernel', 'worker.reuse', 'measure', 'check', 'joint', 'interference', 'sheet.render', 'preview.render'].every((n) => names.includes(n)),
     `ok=${self.ok} failed=${self.failed} pid=${self.workerPid} cases=${names}`)
+
+  // ---- #68 item 1: file_missing candidates stay in the caller's directory ----
+  const { mkdirSync, copyFileSync } = await import('node:fs')
+  const candDir = join(TMPROOT, 'cand-dir')
+  mkdirSync(candDir, { recursive: true })
+  copyFileSync(join(TMPROOT, 'harness_part.step'), join(candDir, 'mug.step'))
+  copyFileSync(join(TMPROOT, 'harness_part.step'), join(candDir, 'mug-v2.step'))
+  const missDir = await callL('measure', { source: join(candDir, 'mug-045.step') })
+  ok('file_missing candidates stay in the caller directory (no cwd noise)',
+    missDir.ok === false && missDir.code === 'file_missing' && Array.isArray(missDir.candidates)
+    && missDir.candidates.length > 0 && missDir.candidates.every((c) => dirname(c) === candDir),
+    JSON.stringify(missDir.candidates ?? []).slice(0, 240))
+
+  // ---- #68 item 2: check(code=...) with no shape is bad-input, not kernel_failed ----
+  const checkEmpty = await callL('check', { code: 'x = 1' })
+  ok('check: code with no shape → bad-input + problems in hint',
+    checkEmpty.ok === false && checkEmpty.code === 'bad-input'
+    && Array.isArray(checkEmpty.problems) && checkEmpty.problems.some((p) => /没有实体/.test(String(p)))
+    && typeof checkEmpty.hint === 'string' && checkEmpty.hint.includes('没有实体'),
+    JSON.stringify(checkEmpty).slice(0, 240))
+  const checkBoom = await callL('check', { code: 'raise RuntimeError("boom")' })
+  ok('check: a real kernel exception stays kernel_failed', checkBoom.ok === false && checkBoom.code === 'kernel_failed',
+    JSON.stringify(checkBoom).slice(0, 200))
+
+  // ---- #68 item 3: balloons clear the geometry boxes and each other ----
+  const balSvg = join(TMPROOT, 'harness_bom_68.svg')
+  const balSheet = await callL('sheet', {
+    assembly: 'harness_issue5_asm', target: balSvg, size: 'A4',
+    materials: { blk: '6061-T6' }, overwrite: true,
+  })
+  const balText = balSheet.ok ? readFileSync(balSvg, 'utf8') : ''
+  const balRe = /<g data-bom-ref="(\d+)"[^>]*><path d="M [^"]*"\/><circle cx="([^"]+)" cy="([^"]+)" r="([^"]+)"/g
+  const balPts = []
+  for (const m of balText.matchAll(balRe)) balPts.push({ no: Number(m[1]), x: Number(m[2]), y: Number(m[3]), r: Number(m[4]) })
+  const rectDist = (x, y, r) => {
+    const cx = Math.min(Math.max(x, r.x), r.x + r.w)
+    const cy = Math.min(Math.max(y, r.y), r.y + r.h)
+    return Math.hypot(x - cx, y - cy)
+  }
+  const layout = Array.isArray(balSheet.layout) ? balSheet.layout : []
+  const clearGeom = balPts.every((b) => layout.every((r) => rectDist(b.x, b.y, r) >= b.r + 0.5))
+  const clearEach = balPts.every((a, i) => balPts.every((b, j) => i === j || Math.hypot(a.x - b.x, a.y - b.y) >= a.r + b.r + 1.5))
+  ok('sheet: balloons clear every view box (no callout on the geometry)',
+    balPts.length > 0 && clearGeom,
+    `${balPts.length} balloons, layout=${JSON.stringify(layout)}`)
+  ok('sheet: balloons do not overlap each other', balPts.length > 0 && clearEach,
+    balPts.map((b) => `${b.no}@${b.x.toFixed(1)},${b.y.toFixed(1)}`).join(' '))
+
+  // ---- #66 item 5: overwrite default + prune --keep + schemaVersion ----
+  const existFile = join(TMPROOT, '8r-exists.step')
+  const firstExp = await callL('export', { source: join(TMPROOT, 'harness_part.step'), target: existFile })
+  const secondExp = await callL('export', { source: join(TMPROOT, 'harness_part.step'), target: existFile })
+  const thirdExp = await callL('export', { source: join(TMPROOT, 'harness_part.step'), target: existFile, overwrite: true })
+  ok('export: an existing target is a conflict unless overwrite:true',
+    firstExp.ok === true && secondExp.ok === false && secondExp.code === 'conflict' && thirdExp.ok === true,
+    `first=${firstExp.ok} second=${secondExp.code} third=${thirdExp.ok}`)
+  const meshTarget = existFile.replace(/\.step$/, '.stl')
+  const meshFirst = await callL('mesh', { source: join(TMPROOT, 'harness_part.step'), target: meshTarget })
+  const meshConflict = await callL('mesh', { source: join(TMPROOT, 'harness_part.step'), target: meshTarget })
+  const meshOk = await callL('mesh', { source: join(TMPROOT, 'harness_part.step'), target: meshTarget, overwrite: true })
+  ok('mesh: an existing target is a conflict unless overwrite:true',
+    meshFirst.ok === true && meshConflict.ok === false && meshConflict.code === 'conflict' && meshOk.ok === true,
+    `first=${meshFirst.ok} conflict=${meshConflict.code} ok=${meshOk.ok}`)
+  const stateDisk = JSON.parse(readFileSync(join(DATA_DIR, 'state.json'), 'utf8'))
+  ok('state.json carries schemaVersion', stateDisk.schemaVersion === 2, String(stateDisk.schemaVersion))
+  const docMake = await callL('doc', { action: 'create', name: 'schema-doc', script: 'import Part\nscene = Part.makeBox(10, 10, 10)' })
+  ok('doc create writes schemaVersion', docMake.ok === true, JSON.stringify(docMake).slice(0, 160))
+  const docPath = join(TMPROOT, 'schema-models', 'schema-doc.json')
+  ok('doc file on disk carries schemaVersion 2', existsSync(docPath) && JSON.parse(readFileSync(docPath, 'utf8')).schemaVersion === 2,
+    `${docPath} -> ${existsSync(docPath) ? JSON.parse(readFileSync(docPath, 'utf8')).schemaVersion : 'n/a'}`)
+  // a newer plugin's doc is refused with conflict instead of failing on undefined fields
+  if (docPath) {
+    const rawDoc = JSON.parse(readFileSync(docPath, 'utf8'))
+    rawDoc.schemaVersion = 99
+    writeFileSync(docPath, JSON.stringify(rawDoc))
+    const newer = await callL('doc', { action: 'show', name: 'schema-doc' })
+    ok('doc: a newer schemaVersion is refused with conflict', newer.ok === false && newer.code === 'conflict'
+      && /schemaVersion=99/.test(String(newer.error ?? '')), JSON.stringify(newer).slice(0, 200))
+  }
+  const sceneBefore = await callL('scene', { action: 'list' })
+  const keepOut = await callL('scene', { action: 'prune', keep: 1 })
+  const sceneAfter = await callL('scene', { action: 'list' })
+  ok('scene prune --keep N keeps only the newest N rows',
+    keepOut.ok === true && (sceneAfter.items || []).length <= 1 && (sceneBefore.items || []).length >= (sceneAfter.items || []).length,
+    `before=${(sceneBefore.items || []).length} after=${(sceneAfter.items || []).length} removed=${(keepOut.removed || []).length}`)
+
+  // ---- #66 item 6: per-call timeoutMs + queue observability ----
+  const badTimeout = await callL('measure', { source: join(TMPROOT, 'harness_part.step'), timeoutMs: 100 })
+  ok('timeoutMs below 5000 is rejected as bad-input', badTimeout.ok === false && badTimeout.code === 'bad-input',
+    JSON.stringify(badTimeout).slice(0, 160))
+  const okTimeout = await callL('measure', { source: join(TMPROOT, 'harness_part.step'), timeoutMs: 60000 })
+  ok('timeoutMs above the minimum is accepted', okTimeout.ok === true, JSON.stringify(okTimeout).slice(0, 160))
+  const envOut = await callL('env', {})
+  ok('env exposes queue/running/elapsedMs', envOut.ok !== false && typeof envOut.queue === 'number'
+    && typeof envOut.running === 'number' && typeof envOut.elapsedMs === 'number' && typeof envOut.runningTool === 'string',
+    JSON.stringify(envOut).slice(0, 240))
+  const docOut = await callL('doctor', {})
+  ok('doctor exposes queue/running/elapsedMs', docOut.ready === true && typeof docOut.queue === 'number'
+    && typeof docOut.running === 'number' && typeof docOut.elapsedMs === 'number',
+    JSON.stringify({ queue: docOut.queue, running: docOut.running, elapsedMs: docOut.elapsedMs }))
 }
 
 // #57 resident-worker lifecycle: timeout kills the kernel with a clear error and

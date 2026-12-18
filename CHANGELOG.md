@@ -1,3 +1,16 @@
+## 0.49.0
+
+按 2026-12-18 的两个 issue（#68 三条复测缺陷 + #66 的 5/6 后续项）：
+
+- **`file_missing.candidates` 只列调用者目录**（#68 ①）：去掉 `readdirSync(process.cwd())` 兜底，不再把 DSH 安装目录的 `bin.js`、无关 png 当候选（上限仍 8 条，同目录相似名优先）。
+- **`check(code=…)` 无实体归 `bad-input`**（#68 ②）：`checked:0` 且 problems 含「没有实体」时 `code:"bad-input"`，problems 同时写进 `hint`；真正的 FreeCAD 异常（如 `raise RuntimeError`、fillet `StdFail_NotDone`）仍是 `kernel_failed`。
+- **装配图球标避让几何**（#68 ③）：球标不再固定偏 `(+9,-9) mm`；从实例锚点沿 16 个方向射线，放到视图框外并避开其他视图框、BOM 表、标题栏与彼此（圆与框/圆间距 ≥ r+1.2mm / 2r+2mm），引线仍从锚点出发。
+- **写文件工具默认不覆盖**（#66 ⑤）：`export`/`sheet`/`mesh`/`unfold` 的 `target` 已存在 → `conflict` + `candidates`，除非显式 `overwrite:true`；`sheet` 的 `dxf`、`export` 的 `alsoStl` 副产物同样检查。
+- **`scene prune --keep N`**（#66 ⑤）：只保留最新 N 条非空场景（省略 `keep` 仍只清无几何空行）。
+- **持久层带 `schemaVersion`**（#66 ⑤）：`state.json`/场景文件/模型文档写 `schemaVersion: 2`（文档保留旧 `schema: 2`）；读到更高版本 → `conflict`（带文件与版本），旧格式读入标 `stateLegacy`/`migratedFrom`。
+- **单次调用 `timeoutMs` + 队列可观测**（#66 ⑥）：所有工具 schema 注入可选 `timeoutMs`（≥5000，只影响该次调用，wrapper 剥离后再传给工具）；`env`/`doctor` 返回 `queue`/`running`/`runningTool`/`runningSession`/`elapsedMs`。
+- 回归：645 → **661** 断言全过（新增 16 条：#68 三条、overwrite 冲突×2、schemaVersion×3、prune keep、timeoutMs×2、env/doctor 队列）；README 同步错误码表与 Agent 约定。
+
 ## 0.48.0
 
 按 2026-12-18 的两个 issue（#64 / #66）把工具契约从「有 code」推进到「模型不解析中文也能走」：

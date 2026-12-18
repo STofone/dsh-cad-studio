@@ -439,6 +439,19 @@ const fail = (code, error, hint, extra) => {
 }
 const refuse = (code, message, hint, extra) => { throw new ToolFailure(code, message, hint, extra) }
 const codeOf = (error, fallback = 'internal') => (error && TOOL_FAIL_CODES.has(error.code) ? error.code : fallback)
+// Persisted-format versions (#66 item 5): state.json / scene payloads carry
+// `schemaVersion`, model documents carry `schemaVersion` beside their old
+// `schema: 2`. A file written by a newer plugin is refused with an explicit
+// "needs migration" message instead of failing later on undefined fields.
+const STATE_SCHEMA_VERSION = 2
+const DOC_SCHEMA_VERSION = 2
+const assertNotNewerSchema = (raw, label, path, supported = STATE_SCHEMA_VERSION) => {
+  if (!raw || typeof raw !== 'object') return
+  const v = raw.schemaVersion
+  if (v !== undefined && Number.isFinite(Number(v)) && Number(v) > supported) {
+    refuse('conflict', `${label} 的 schemaVersion=${v} 高于当前支持的 ${supported}：需要升级插件或迁移（${path}）`, '升级 dsh-cad-studio 或迁移该文件后再试')
+  }
+}
 const failOf = (error) => {
   const code = codeOf(error)
   const message = error && error.message !== undefined ? String(error.message) : String(error)
@@ -564,13 +577,10 @@ function fileCandidates(path) {
     }
     const ranked = [...new Set([...sameExt, ...entries])].map((f) => ({ f, r: rank(f) })).filter((x) => x.r > 0)
       .sort((a, b) => b.r - a.r || a.f.localeCompare(b.f))
+    // Only the caller's own directory (#68 item 1): a cwd fallback pulled the
+    // DSH install directory (bin.js, unrelated images) into `candidates`, which
+    // leaked paths and pointed the model at files it never meant.
     for (const { f } of ranked) { if (out.length >= 8) break; push(join(dir, f)) }
-    if (out.length < 8) {
-      for (const e of readdirSync(process.cwd(), { withFileTypes: true })) {
-        if (out.length >= 8) break
-        if (e.isFile() && e.name.toLowerCase() !== base.toLowerCase()) push(join(process.cwd(), e.name))
-      }
-    }
   } catch {}
   return out.slice(0, 8)
 }
@@ -1339,6 +1349,15 @@ class FreeCadBridge {
       available: Boolean(this.bin),
       scenes: this.scenes.size,
       latest: this.latest?.id ?? '',
+      // #66 item 6: queue observability — the worker is one serial process, so
+      // a caller can see what is running and how long it has been running.
+      schemaVersion: STATE_SCHEMA_VERSION,
+      stateLegacy: Boolean(this.stateLegacy),
+      queue: this.worker?.pending?.length ?? 0,
+      running: this.running || 0,
+      runningTool: this.runningTool ?? '',
+      runningSession: this.runningSession ?? '',
+      elapsedMs: this.runningSince ? Math.max(0, Date.now() - this.runningSince) : 0,
     }
   }
 
@@ -1397,7 +1416,7 @@ class FreeCadBridge {
     await mkdir(scenes, { recursive: true })
     const file = join(scenes, `${id}.json`)
     const tmp = `${file}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`
-    await writeFile(tmp, JSON.stringify({ ...packed, row }), 'utf8')
+    await writeFile(tmp, JSON.stringify({ schemaVersion: STATE_SCHEMA_VERSION, ...packed, row }), 'utf8')
     await rename(tmp, file)
   }
 
@@ -1444,11 +1463,15 @@ class FreeCadBridge {
     let prevLatest = null
     try {
       const prev = JSON.parse(await readFile(join(dir, 'state.json'), 'utf8'))
+      assertNotNewerSchema(prev, '状态文件 state.json', join(dir, 'state.json'))
+      if (prev.schemaVersion === undefined) this.stateLegacy = true
       prevAssemblies = Array.isArray(prev.assemblies) ? prev.assemblies : []
       if (prev.appearances && typeof prev.appearances === 'object') prevAppearances = prev.appearances
       prevHistory = Array.isArray(prev.history) ? prev.history : []
       prevLatest = prev.latest ?? null
-    } catch {}
+    } catch (error) {
+      if (error instanceof ToolFailure) throw error
+    }
     // Keep new ids clear of the ones already in use.
     for (const rec of this.assembleRecords(prevAssemblies).values()) {
       const n = Number(String(rec.id).replace(/\D+/g, ''))
@@ -1508,6 +1531,7 @@ class FreeCadBridge {
         ? { id: latest.id, title: latest.title, at: latest.at }
         : null
     const pointer = {
+      schemaVersion: STATE_SCHEMA_VERSION,
       runtime: { ...this.status(), version: this.kernelVersion || '' },
       latest: latestPointer,
       // Newest first, trimmed: the panel's model switcher reads this list.
@@ -1552,9 +1576,13 @@ class FreeCadBridge {
    */
   async hydrateHistory() {
     if (this.historyHydrated) return
+    let statePointer = null
+    try { statePointer = JSON.parse(await readFile(join(FreeCadBridge.dataDir, 'state.json'), 'utf8')) } catch {}
+    assertNotNewerSchema(statePointer, '状态文件 state.json', join(FreeCadBridge.dataDir, 'state.json'))
+    if (statePointer && statePointer.schemaVersion === undefined) this.stateLegacy = true
     this.historyHydrated = true
     try {
-      const pointer = JSON.parse(await readFile(join(FreeCadBridge.dataDir, 'state.json'), 'utf8'))
+      const pointer = statePointer ?? {}
       if (!this.modelsDir && typeof pointer.modelsDir === 'string') this.modelsDir = pointer.modelsDir
       if (Array.isArray(pointer.modelsDirs)) this.modelsSeen = [...new Set([...this.modelsSeen, ...pointer.modelsDirs.filter((d) => typeof d === 'string' && d)])].slice(0, 12)
       if (!this.lastSession && typeof pointer.lastSession === 'string') this.lastSession = pointer.lastSession
@@ -2617,7 +2645,7 @@ exec(compile(open(__cad_target, encoding="utf-8").read(), __cad_target, "exec"),
     }
   }
 
-  async run(code, { title, publishHint = true, publish = true, meta = null, docKey = '', sceneId = '', source = null } = {}) {
+  async run(code, { title, publishHint = true, publish = true, meta = null, docKey = '', sceneId = '', source = null, timeoutMs = null } = {}) {
     const bin = this.refresh()
     if (!bin) {
       return { ok: false, code: 'unavailable', error: process.platform === 'win32'
@@ -2625,6 +2653,9 @@ exec(compile(open(__cad_target, encoding="utf-8").read(), __cad_target, "exec"),
         : 'freecadcmd not found; set freecadPath in the plugin config' }
     }
     const cfg = this.getConfig()
+    const callTimeout = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+      ? Math.max(5000, Number(timeoutMs))
+      : (Number.isFinite(Number(this.currentTimeoutMs)) && Number(this.currentTimeoutMs) > 0 ? Number(this.currentTimeoutMs) : cfg.timeoutMs)
     // Models reach for `scene = box` far more often than for `__out["scene"]`, and a
     // silent no-publish makes them claim success that never happened. Accept both:
     // any shape bound to scene/shape/result is tessellated and published.
@@ -2657,14 +2688,14 @@ print("${BEGIN}" + __json.dumps(_safe(_payload)) + "${END}", flush=True)\n`
         // problem rather than after.
         this.killWorker()
       }
-      result = await this._runResident(bin, wrapped, cfg.timeoutMs)
+      result = await this._runResident(bin, wrapped, callTimeout)
       if (result.workerMissing || (!result.timedOut && /worker exited|worker killed/.test(String(result.err)))) {
         // The resident kernel died (OCC crash, OOM, container restart). Never
         // surface that as a script failure: boot one and run the job once.
-        result = await this._runOneShot(bin, wrapped, cfg.timeoutMs)
+        result = await this._runOneShot(bin, wrapped, callTimeout)
       }
     } else {
-      result = await this._runOneShot(bin, wrapped, cfg.timeoutMs)
+      result = await this._runOneShot(bin, wrapped, callTimeout)
     }
     {
       const stdoutStart = result.out.indexOf(BEGIN)
@@ -2680,11 +2711,11 @@ print("${BEGIN}" + __json.dumps(_safe(_payload)) + "${END}", flush=True)\n`
         if (result.timedOut) {
           // We killed it; whatever the dying kernel printed to stderr is noise.
           failure.timedOut = true
-          failure.error = `FreeCAD 内核执行超时（${cfg.timeoutMs} ms），已终止内核进程，下一次调用会自动重启`
+          failure.error = `FreeCAD 内核执行超时（${callTimeout} ms），已终止内核进程，下一次调用会自动重启`
         } else if (message) failure.error = message
         else if (/job timed out after/.test(rawErr)) {
           failure.timedOut = true
-          failure.error = `FreeCAD 内核执行超时（${cfg.timeoutMs} ms），已终止内核进程，下一次调用会自动重启`
+          failure.error = `FreeCAD 内核执行超时（${callTimeout} ms），已终止内核进程，下一次调用会自动重启`
         }
         const hint = hintForException(message)
         if (hint) failure.hint = hint
@@ -3013,14 +3044,38 @@ __out = {
       },
     }
   }
+  const withTimeoutProp = (definition) => {
+    const params = definition.parameters && typeof definition.parameters === 'object' ? definition.parameters : { type: 'object', properties: {} }
+    const properties = { ...(params.properties ?? {}) }
+    if (!properties.timeoutMs) {
+      properties.timeoutMs = { type: 'number', description: 'Per-call kernel timeout in milliseconds (default 180000; min 5000; only tools that run FreeCAD are affected).' }
+    }
+    return { ...params, properties }
+  }
   const tool = (definition) => ctx.effect(() => ctx.tools.register({
     ...definition,
+    parameters: withTimeoutProp(definition),
     output: declaredOutput(definition),
     execute: async (args, exec) => {
       const session = sessionOf(exec)
+      // #66 item 6: a per-call timeout overrides the configured default for
+      // this one tool invocation; it is stripped before the tool sees args.
+      let callTimeout = null
+      if (args && typeof args === 'object' && Object.prototype.hasOwnProperty.call(args, 'timeoutMs')) {
+        const t = Number(args.timeoutMs)
+        if (!Number.isFinite(t) || t < 5000) {
+          return fail('bad-input', `timeoutMs 需要 ≥ 5000 的毫秒数（收到 ${JSON.stringify(args.timeoutMs)}）`, '例如 timeoutMs: 60000')
+        }
+        callTimeout = Math.min(3600000, Math.floor(t))
+        const { timeoutMs: _drop, ...rest } = args
+        args = rest
+      }
       bridge.currentSession = session
       // A tool is working right now: the panel watches this to show itself on
       // the live tab (and only for the session that is actually running).
+      if (!bridge.running) bridge.runningSince = Date.now()
+      bridge.runningTool = definition.name
+      bridge.currentTimeoutMs = callTimeout
       bridge.running = (bridge.running || 0) + 1
       bridge.runningSession = session
       try {
@@ -3051,7 +3106,12 @@ __out = {
         return failOf(error)
       } finally {
         bridge.running = Math.max(0, (bridge.running || 1) - 1)
-        if (!bridge.running) bridge.runningSession = ''
+        if (!bridge.running) {
+          bridge.runningSession = ''
+          bridge.runningTool = ''
+          bridge.runningSince = 0
+        }
+        bridge.currentTimeoutMs = null
       }
     },
   }))
@@ -3061,7 +3121,7 @@ __out = {
     description: 'Report the CAD Studio runtime: whether freecadcmd is available, its path, and the latest published scene.',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     output: {
-      schema: { type: 'object', properties: { available: { type: 'boolean' }, binary: { type: 'string' }, scenes: { type: 'number' }, latest: { type: 'string' } } },
+      schema: { type: 'object', properties: { available: { type: 'boolean' }, binary: { type: 'string' }, scenes: { type: 'number' }, latest: { type: 'string' }, schemaVersion: { type: 'number' }, stateLegacy: { type: 'boolean' }, queue: { type: 'number' }, running: { type: 'number' }, runningTool: { type: 'string' }, runningSession: { type: 'string' }, elapsedMs: { type: 'number' } } },
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
     },
     execute: async () => {
@@ -3314,6 +3374,7 @@ __out = {
         id: { type: 'string', description: 'Scene id, e.g. scene-12. Required for delete and rename.' },
         ids: { type: 'array', items: { type: 'string' }, description: 'Delete several rows at once (a refit can leave a dozen); same as calling delete once per id.' },
         title: { type: 'string', description: 'New title (rename only).' },
+        keep: { type: 'integer', minimum: 0, description: 'prune only: keep the newest N scenes; older rows are removed too (omit = only drop rows with no geometry).' },
       },
       additionalProperties: false,
     },
@@ -3321,7 +3382,7 @@ __out = {
       schema: { type: 'object', properties: { ok: { type: 'boolean' }, scenes: { type: 'number' } } },
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
     },
-    execute: async ({ action, id, title, ids }) => {
+    execute: async ({ action, id, title, ids, keep }) => {
       const kind = String(action ?? 'list')
       // A fresh process starts with an empty in-memory list; the rows live in
       // state.json until the next publish hydrates them.
@@ -3359,13 +3420,24 @@ __out = {
         return { ok: failed.length === 0, removed, failed, scenes: bridge.history.length, latest: bridge.latest ? bridge.latest.id : '' }
       }
       if (kind === 'prune') {
-        const doomed = bridge.listSceneRows().filter((r) => (r.triangles ?? 0) === 0 && (r.volume ?? 0) === 0).map((r) => r.id)
+        const rows = bridge.listSceneRows()
+        const doomed = rows.filter((r) => (r.triangles ?? 0) === 0 && (r.volume ?? 0) === 0).map((r) => r.id)
+        // #66 item 5: `keep: N` keeps only the newest N non-empty rows; the rest
+        // are pruned as well. Without it, prune stays "drop empty rows only".
+        if (Number.isInteger(keep) && keep >= 0) {
+          const keepIds = new Set([...rows]
+            .filter((r) => !doomed.includes(r.id))
+            .sort((a, b) => String(b.at ?? '').localeCompare(String(a.at ?? '')))
+            .slice(0, keep)
+            .map((r) => r.id))
+          for (const r of rows) if (!keepIds.has(r.id) && !doomed.includes(r.id)) doomed.push(r.id)
+        }
         const removed = []
         for (const key of doomed) { try { await bridge.removeScene(key); removed.push(key) } catch { /* keep going: one bad row must not block the rest */ } }
         return { ok: true, removed, scenes: bridge.history.length, latest: bridge.latest ? bridge.latest.id : '' }
       }
       if (kind === 'rename') return bridge.renameScene(id, title)
-      return { ok: false, code: 'bad-input', error: `不支持的 action：${kind}（list / delete / rename）` }
+      return { ok: false, code: 'bad-input', error: `不支持的 action：${kind}（list / get / delete / rename / prune）`, allowed: ['list', 'get', 'delete', 'rename', 'prune'] }
     },
   })
 
@@ -3380,11 +3452,18 @@ __out = {
     output: { schema: { type: 'object' }, render: (args, value) => [{ type: 'text', text: renderDoctor(value) }] },
     execute: async () => {
       const diag = diagnose(bridge, bridge.getConfig())
+      const st = bridge.status()
       return {
         ready: diag.ready,
         kernel: diag.kernel.available ? [diag.kernel.binary, diag.kernel.version].filter(Boolean).join(' · ') : '',
         checks: diag.checks.map((c) => `${c.ok ? 'ok' : (c.required ? 'FAIL' : 'warn')} ${c.label}: ${c.detail}${c.fix ? ` — ${c.fix}` : ''}`),
         capabilities: diag.capabilities,
+        // #66 item 6: the worker is a single serial process; show what is
+        // running and how long it has been running so a queued call is visible.
+        queue: st.queue,
+        running: st.running,
+        runningTool: st.runningTool,
+        elapsedMs: st.elapsedMs,
       }
     },
   })
@@ -3704,6 +3783,7 @@ for _n in ("scene", "_shape", "shape", "result"):
 
         ...GEOM_SOURCE_PROPS,
         target: { type: 'string', description: 'Absolute output path; the extension picks the format (.step/.stp/.brep/.iges/.igs/.stl).' },
+        overwrite: { type: 'boolean', description: 'Overwrite the target if it already exists (default false: an existing file is a conflict).' },
         minVolume: { type: 'number', description: 'Drop solids smaller than this (mm³). Use it to keep round wires and dust out of a print file; the return says how many were filtered.' },
         alsoStl: { type: 'boolean', description: 'Also write an STL next to the target (a light file for viewers that do not read STEP). Works for every input path, including model=; the return carries stl.{path,bytes,facets}, or warnings when the sidecar could not be written.' },
         check: { type: 'array', items: { type: 'string' }, description: 'Paths to read back after writing (e.g. the file you just exported): each gets {exists, bytes, solids, faces, shells, volume, valid}. A file that opens but is invalid is the failure this catches.' },
@@ -3716,7 +3796,7 @@ for _n in ("scene", "_shape", "shape", "result"):
       schema: { type: 'object', properties: { ok: { type: 'boolean' }, path: { type: 'string' }, bytes: { type: 'number' } } },
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
-    execute: async ({ target, source, code, model, assembly, minVolume, alsoStl, unify, check }) => {
+    execute: async ({ target, source, code, model, assembly, minVolume, alsoStl, unify, check, overwrite }) => {
       if (!target || extOf(target) === '') {
         return { ok: false, code: 'bad-input', error: `target 需要带扩展名（${SUPPORTED_FILE_EXTS.map((e) => `.${e}`).join(' / ')}）` }
       }
@@ -3725,6 +3805,15 @@ for _n in ("scene", "_shape", "shape", "result"):
       // code instead of a kernel_failed traceback (#64 item 1).
       if (!SUPPORTED_FILE_EXTS.includes(extOf(target))) {
         return fail('unsupported', `不支持的导出格式：.${extOf(target)}`, SUPPORTED_HINT, { allowed: SUPPORTED_FILE_EXTS.map((e) => `.${e}`) })
+      }
+      if (existsSync(target) && overwrite !== true) {
+        return fail('conflict', `目标文件已存在：${target}`, '加 overwrite:true 覆盖，或换一个 target', { candidates: [target] })
+      }
+      if (alsoStl) {
+        const side = target.replace(/\.[^./\\]+$/, '.stl')
+        if (side !== target && existsSync(side) && overwrite !== true) {
+          return fail('conflict', `目标文件已存在：${side}`, '加 overwrite:true 覆盖，或换一个 target', { candidates: [side] })
+        }
       }
       const givenSources = [source, code, model, assembly].filter((v) => typeof v === 'string' && v.trim() !== '')
       if (givenSources.length > 1) return { ok: false, code: 'bad-input', error: '只能给一个几何来源（source / model / assembly / code 四选一）' }
@@ -3779,6 +3868,7 @@ for _n in ("scene", "_shape", "shape", "result"):
         ...GEOM_SOURCE_PROPS,
         ...SHEET_OPTION_PROPS,
         target: { type: 'string', description: 'Absolute .svg output path.' },
+        overwrite: { type: 'boolean', description: 'Overwrite the target if it already exists (default false: an existing file is a conflict).' },
       },
       required: ['target'],
       additionalProperties: false,
@@ -3787,8 +3877,13 @@ for _n in ("scene", "_shape", "shape", "result"):
       schema: { type: 'object', properties: { ok: { type: 'boolean' }, path: { type: 'string' }, scale: { type: 'number' } } },
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
-    execute: async ({ target, source, code, model, assembly, size, projection, views, scale, title, number, material, frame, dims, dxf, bom, materials, holes }) => {
+    execute: async ({ target, source, code, model, assembly, size, projection, views, scale, title, number, material, frame, dims, dxf, bom, materials, holes, overwrite }) => {
       if (!target || extOf(target) !== 'svg') return { ok: false, code: 'bad-input', error: 'target must be a .svg path' }
+      if (existsSync(target) && overwrite !== true) return fail('conflict', `目标文件已存在：${target}`, '加 overwrite:true 覆盖，或换一个 target', { candidates: [target] })
+      if (dxf) {
+        const side = target.replace(/\.svg$/i, '.dxf')
+        if (existsSync(side) && overwrite !== true) return fail('conflict', `目标文件已存在：${side}`, '加 overwrite:true 覆盖，或换一个 target', { candidates: [side] })
+      }
       const srcInfo = await srcFrom({ source, code, model, assembly })
       if (!srcInfo) return { ok: false, code: 'bad-input', error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
       if (srcInfo.error) return failFrom(srcInfo)
@@ -3932,7 +4027,14 @@ for _n in ("scene", "_shape", "shape", "result"):
   `__floor = ${JSON.stringify(floor)}`,
   `__label = ${JSON.stringify(label)}`,
 ])
-      return bridge.run(py, { title: 'check', publish: false, publishHint: false })
+      const out = await bridge.run(py, { title: 'check', publish: false, publishHint: false })
+      // No shape at all is the caller's code's problem, not a kernel failure
+      // (#68 item 2): keep the machine-readable code and surface the problems.
+      if (out && out.ok === false) {
+        if (!out.hint && Array.isArray(out.problems) && out.problems.length) out.hint = out.problems.slice(0, 3).join('；')
+        if (out.checked === 0 && Array.isArray(out.problems) && out.problems.some((p) => /没有实体/.test(String(p))) && (!out.code || out.code === 'kernel_failed')) out.code = 'bad-input'
+      }
+      return out
     },
   })
 
@@ -3945,6 +4047,7 @@ for _n in ("scene", "_shape", "shape", "result"):
 
         ...GEOM_SOURCE_PROPS,
         target: { type: 'string', description: 'Absolute path: .dxf (polylines) or .svg (outline).' },
+        overwrite: { type: 'boolean', description: 'Overwrite the target if it already exists (default false: an existing file is a conflict).' },
         deflection: { type: 'number', description: 'Curve sampling for the outline, mm (default 0.25).' },
         holes: { type: 'boolean', description: 'Include inner wires (holes) as separate closed outlines (default true).' },
       },
@@ -3954,10 +4057,11 @@ for _n in ("scene", "_shape", "shape", "result"):
       schema: { type: 'object', properties: { ok: { type: 'boolean' }, unfolded: { type: 'number' }, areaModel: { type: 'number' }, areaFlat: { type: 'number' }, curvedSkipped: { type: 'number' }, target: { type: 'string' } } },
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
-    execute: async ({ source, code, model, assembly, target, deflection = 0.25, holes = true }) => {
+    execute: async ({ source, code, model, assembly, target, deflection = 0.25, holes = true, overwrite }) => {
       if (!source && !code && !model && !assembly) return { ok: false, code: 'bad-input', error: 'pass source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
       const absTarget = target ? String(target) : ''
       if (absTarget && !(absTarget.startsWith('/') || /^[A-Za-z]:[\\/]/.test(absTarget))) return { ok: false, code: 'bad-input', error: 'target must be an absolute path' }
+      if (absTarget && existsSync(absTarget) && overwrite !== true) return fail('conflict', `目标文件已存在：${absTarget}`, '加 overwrite:true 覆盖，或换一个 target', { candidates: [absTarget] })
       const srcInfo = await srcFrom({ source, code, model, assembly })
       if (!srcInfo) return { ok: false, code: 'bad-input', error: 'pass either source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
       if (srcInfo.error) return failFrom(srcInfo)
@@ -4003,6 +4107,7 @@ for _n in ("scene", "_shape", "shape", "result"):
 
         ...GEOM_SOURCE_PROPS,
         target: { type: 'string', description: 'Write the STL here (absolute path).' },
+        overwrite: { type: 'boolean', description: 'Overwrite the target if it already exists (default false: an existing file is a conflict).' },
         deflection: { type: 'number', description: 'Linear deflection in mm (smaller = finer, default 0.2).' },
         angular: { type: 'number', description: 'Angular deflection in radians (default 0.5).' },
         targetSize: { type: 'integer', description: 'Decimate down to at most this many facets (optional).' },
@@ -4016,10 +4121,11 @@ for _n in ("scene", "_shape", "shape", "result"):
       schema: { type: 'object', properties: { ok: { type: 'boolean' }, facets: { type: 'number' }, points: { type: 'number' }, bytes: { type: 'number' } } },
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
     },
-    execute: async ({ source, code, model, assembly, target, deflection, angular, targetSize, fillHoles, repair, quiet }) => {
+    execute: async ({ source, code, model, assembly, target, deflection, angular, targetSize, fillHoles, repair, quiet, overwrite }) => {
       if (!source && !code && !model && !assembly) return { ok: false, code: 'bad-input', error: 'pass source (a model file), model (a saved document), assembly or code (FreeCAD Python)' }
       if (!target) return { ok: false, code: 'bad-input', error: 'target 是必填的：STL 写到哪里' }
       if (extOf(target) !== 'stl') return { ok: false, code: 'bad-input', error: `target 必须是 .stl 文件（收到：${target}）`, allowed: ['.stl'] }
+      if (existsSync(target) && overwrite !== true) return fail('conflict', `目标文件已存在：${target}`, '加 overwrite:true 覆盖，或换一个 target', { candidates: [target] })
       const defl = Number.isFinite(deflection) ? Number(deflection) : 0.2
       const ang = Number.isFinite(angular) ? Number(angular) : 0.5
       const size = Number.isInteger(targetSize) && targetSize > 0 ? targetSize : 0
@@ -5102,6 +5208,9 @@ for _n in ("scene", "_shape", "shape", "result"):
       throw new ToolFailure('missing', `没有这个模型：${key}（可先 cad_studio_doc list 看看有哪些）`)
     }
     const doc = JSON.parse(text)
+    assertNotNewerSchema(doc, `模型文档 ${key}`, modelFile(key, dir), DOC_SCHEMA_VERSION)
+    if (doc.schemaVersion === undefined) doc.migratedFrom = doc.schema ?? 1
+    doc.schemaVersion = DOC_SCHEMA_VERSION
     doc.params = doc.params && typeof doc.params === 'object' ? doc.params : {}
     doc.paramMeta = normalizeParamMeta(doc.paramMeta, doc.params)
     doc.history = Array.isArray(doc.history) ? doc.history : []
@@ -5141,6 +5250,7 @@ for _n in ("scene", "_shape", "shape", "result"):
   const writeModel = async (doc, dir) => {
     await mkdir(dir, { recursive: true })
     doc.schema = 2
+    doc.schemaVersion = DOC_SCHEMA_VERSION
     // Only feature documents have a graph; a script document is code-not-data.
     if (Array.isArray(doc.features)) {
       doc.graph = { tip: doc.tip ?? null, nodes: doc.features }
