@@ -96,7 +96,7 @@ npm 包：<https://www.npmjs.com/package/dsh-cad-studio>（`dsh plugin` / DSH �
 
 | 领域 | 能做什么 |
 |---|---|
-| 建模 | 声明式特征（box / cylinder / sphere / cone / torus / extrude / revolve / loft / sweep / fuse / cut / common / fillet / chamfer / shell / pattern / translate / rotate / mirror），草图 + 约束驱动，拔模挤出；也可以 `cad_studio_run` 直接跑任意 FreeCAD Python（`script` 传工作区脚本路径可导入同级 `.py` 模块与 `sys`/`os`；内联代码仍只允许 Part/Import/Mesh 等建模模块） |
+| 建模 | 声明式特征（box / cylinder / sphere / cone / torus / extrude / revolve / loft / sweep / fuse / cut / common / fillet / chamfer / shell / pattern / translate / rotate / mirror），草图 + 约束驱动，拔模挤出；也可以 `cad_studio_run` 直接跑任意 FreeCAD Python（`script` 传工作区脚本路径：cwd 为脚本目录、可导入同级 `.py` 模块与 `sys`/`os`；内联代码仍只允许 Part/Import/Mesh 等建模模块） |
 | 模型文档 | `cad_studio_doc` 两种模型：`script`（自由脚本）与 `features`（特征图）。改一条特征整表重算、失败整表回滚；支持改名、复制、`from:"…/x.step"` 把已有 STEP 变成可编辑文档 |
 | 装配 | `cad_studio_assembly` 按 STEP 文件引用零件，同名原地重建保住关节/mate/外观；`joint` / `mate` / `drive` / `explode` 做运动与爆炸图；`deps` 管来源文件（漂移检测、relink、rebuild、prune） |
 | 出图 | `sheet`（图框 + 标题栏 + 三视图 + 尺寸 + 标准比例，A4/A3/A2，可出 DXF；装配出 BOM 明细表 + 球标，单件出孔位中心线与 `4×Ø6 通孔` 标注）、`preview`（把出图渲成 PNG，agent 自己先看一眼；`source/model/assembly` 直接出图，`width` 是整张图的像素宽）、`section`（截面，孔取负）、`unfold`（板材展开图 DXF/SVG）、`export`（STEP/STL/BREP/IGES）、`mesh`（打印网格：去重/补洞/减面）、`render`（3D 着色 PNG：`camera{azimuth,elevation,distance,target,fov}`、`size`，默认自动取景；装配按实例着色）、`animate`（驱动关节出逐帧 PNG 与循环 GIF：`joint`/`from`/`to`/`steps`/`fps`/`frames`/`gif`） |
@@ -454,6 +454,8 @@ ok 模型目录: 跟随会话工作区（<cwd>/cad-models）
 - 特征参数在 `normalizeFeature` 阶段就校验，报错带行号与名字：`特征 f10（倒角_左后） cut：需要 with 子图元（…）`——不会再从 FreeCAD 里冒出一句 `第 10 步（cut）失败：'with'`。
 - 删掉的面板行不会被下一次发布「复活」：`persist()` 会跟磁盘对账，只保留磁盘上还有的、或本进程发布过的行。
 - **`run` 不再每次冷启动一个 `freecadcmd`**：默认复用常驻内核（`reuseWorker`），跨任务保留的只有 FreeCAD 进程本身；每个任务的 globals 依然是全新的，脚本之间看不到彼此的变量。内核被脚本弄崩时下一次调用自动降级为一次性进程并重建内核。
+- **`run script` 的 cwd 是脚本目录**（0.50.1）：传 `script` 时脚本在自身目录下运行（`os.chdir`），返回值带 `script` 与 `cwd`；内联 `code` 不改变 cwd。
+- **headless 下写文件只用 `Part.export`**（0.50.1）：`Import.export([shape], path)` 在 freecadcmd 里返回 `None` 且不落盘（脚本仍 `ok:true`），不是可用写法；`cad_studio_export` 或 `Part.export([shape], path)` 才会真正写文件。
 - **`run` 的模块白名单**：只放行 `Part` / `Import` / `Mesh` / `MeshPart` / `FreeCAD` / `Draft` / `Sketcher` / `PartDesign` 与 `math` / `json` / `statistics` 等纯计算库；`os` / `subprocess` / `sys` / `socket` 和 `__import__` 都会被拒（脚本跑在内核进程里，能开网络和文件的 API 也不该暴露给提示词）。
 - **`check` 新增 `minWall`（最小壁厚，默认 0 = 关）**：对成对的平行平面量间距，`problems` 里会写「疑似薄壁：… 平行平面间距」并进 `thinWalls`；面数 >800 的复杂件自动跳过（启发式，不是精确厚度分析）。
 - **失败统一为 `{ok:false, code, error}`**（0.47.0）：`code` 是封闭集合——`bad-input`（参数缺/冲突/未知 action/未知特征）、`missing`（按名字查不到模型/文档/场景/文件夹）、`file_missing`（给了路径但不存在）、`unsupported`（格式不支持）、`assembly_not_found`、`assembly_incomplete`、`scene_model`、`no_browser`、`kernel_failed`（FreeCAD 内核执行失败或超时）、`conflict`（写冲突/无可撤操作/锚点歧义）、`internal`（未归类的异常）。`tool()` 包装会把任何漏标 `code` 的 `ok:false` 补成 `internal`；提示词按 `code` 分支，不要再匹配中文（#42 的那套码只有一半工具在用，0.47.0 补齐到 24 个工具、100+ 处失败返回）。

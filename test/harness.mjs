@@ -132,6 +132,8 @@ ok('python error carries stderr', typeof badPy.stderr === 'string' && badPy.stde
 // ---- 4c. #46 item 46.3: the run allowlist is an allowlist ----------------
 const runBad = await call('cad_studio_run', { code: 'import os\nscene = Part.makeBox(1,1,1)', publish: false })
 ok('run: import os is refused by the allowlist', runBad.ok === false && /被拒[\s\S]*os/.test(String(runBad.error)), JSON.stringify(runBad).slice(0, 160))
+ok('run: the rejection hint names Part.export, not the silent Import.export (#73)',
+  /Part\.export/.test(String(runBad.error)) && !/Import\.export/.test(String(runBad.error)), String(runBad.error).slice(-90))
 const runDyn = await call('cad_studio_run', { code: 'x = __import__("os")\nscene = Part.makeBox(1,1,1)', publish: false })
 ok('run: __import__ is refused', runDyn.ok === false && /__import__/.test(String(runDyn.error)), JSON.stringify(runDyn).slice(0, 160))
 const runGood = await call('cad_studio_run', { code: 'import math\nscene = Part.makeBox(1, 1, math.sqrt(4))', publish: false })
@@ -2353,6 +2355,8 @@ endsolid t
   ok('preview: renders a PNG or names the missing browser',
     (pv.ok === true && pv.published === false && existsSync(pv.image) && pv.width > 100) ||
     (pv.ok === false && pv.code === 'no_browser'), JSON.stringify(pv).slice(0, 200))
+  ok('preview: leaves no -wrap.html beside the PNG (#73)',
+    readdirSync(TMPROOT).every((f) => !/-wrap\.html$/.test(f)), readdirSync(TMPROOT).filter((f) => /wrap/.test(f)).join(','))
   const pvSvgOnly = await call('cad_studio_preview', { svg: pvSvg, format: 'svg' })
   ok('preview: format svg hands back the source path', pvSvgOnly.ok === true && pvSvgOnly.image === pvSvg, JSON.stringify(pvSvgOnly).slice(0, 160))
   const noBrowser = await call('cad_studio_preview', { svg: join(TMPROOT, 'does-not-exist.svg') })
@@ -3507,6 +3511,8 @@ for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [di
     const covered = (p) => filesList.some((f) => f === p || (f.endsWith('/*') ? p.startsWith(f.slice(0, -1)) : p.startsWith(f.replace(/\/$/, '') + '/')))
     const missing = links.filter((p) => !existsSync(join(PLUGIN_DIR, p)) || !covered(p))
     ok('package files: every README relative link target is packed', links.length > 0 && missing.length === 0, missing.join(' ') || links.join(' '))
+    ok('package: description tool count matches the registry (#73)',
+      local.size === 31 && pkg.description.includes(`（给 AI 的 ${local.size} 个工具）`), `${local.size} tools | ${pkg.description}`)
   }
 
   // #70 item 2: legacy state.json -> env reports legacy=true, first write clears it
@@ -3638,6 +3644,16 @@ for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [di
     ok('run script: a missing script is file_missing', missScript.ok === false && missScript.code === 'file_missing', JSON.stringify(missScript).slice(0, 120))
     const inlineOs = await callL('run', { code: 'import os\nscene = Part.makeBox(1, 1, 1)' })
     ok('run inline: os/sys stay rejected in inline code', inlineOs.ok === false && inlineOs.code === 'bad-input', JSON.stringify(inlineOs).slice(0, 120))
+    writeFileSync(join(ws, 'cwd.py'), 'import os\nopen("relative_out.txt", "w").write("x")\n__out = {"osCwd": os.getcwd()}\n')
+    const cr = await callL('run', { script: 'cwd.py', publish: false }, exec)
+    ok('run script (#73): cwd is the script directory, relative paths land there, result reports script+cwd',
+      cr.ok === true && String(cr.osCwd).replace(/\\/g, '/') === ws && cr.cwd === ws && String(cr.script).replace(/\\/g, '/') === ws + '/cwd.py'
+      && existsSync(join(ws, 'relative_out.txt')) && !existsSync(join(PLUGIN_DIR, 'relative_out.txt')),
+      JSON.stringify({ ok: cr.ok, osCwd: cr.osCwd, cwd: cr.cwd, script: cr.script }).slice(0, 220))
+    const inlineCwd = await callL('run', { code: '__out = {"osCwd": os.getcwd()}', publish: false })
+    ok('run inline (#73): inline code keeps the process cwd after a script job',
+      inlineCwd.ok === true && String(inlineCwd.osCwd).replace(/\\/g, '/') === process.cwd().replace(/\\/g, '/'),
+      JSON.stringify({ osCwd: inlineCwd.osCwd, want: process.cwd() }))
   }
 }
 
