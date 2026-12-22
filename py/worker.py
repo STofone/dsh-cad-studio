@@ -42,6 +42,10 @@ for line in _stdin:
         continue
     g = {"__name__": "__cad_job__", "os": os}
     try:
+        _cwd0 = os.getcwd()
+    except BaseException:
+        _cwd0 = None
+    try:
         exec(compile(job.get("code", ""), "<cad-job>", "exec"), g)
     except BaseException:
         # Same payload shape a raising script prints, so the caller sees one
@@ -53,6 +57,14 @@ for line in _stdin:
         except BaseException:
             _payload = _BEGIN + "{\"ok\": false, \"error\": \"worker could not encode the traceback\"}" + _END + "\n"
         sys.stdout.write(_payload)
+    finally:
+        # A script job chdirs into its own directory (#73); restore the cwd so
+        # the next inline job in this resident kernel sees the original one.
+        if _cwd0 is not None:
+            try:
+                os.chdir(_cwd0)
+            except BaseException:
+                pass
     try:
         sys.stdout.flush()
     except BaseException:

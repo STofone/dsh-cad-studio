@@ -1,3 +1,13 @@
+## 0.50.1
+
+按 2026-12-21 的 #73 复测四条：
+
+- **`run script` 的 cwd 改为脚本目录**（#73 ①）：脚本包装开头 `os.chdir(脚本目录)`（无脚本目录时工作区），返回值带 `script` 与该 `cwd`；worker 在每个 job 结束后恢复原 cwd，内联 `code` 的 cwd 不受脚本影响。之前 cwd 是 DSH 安装目录，`os.makedirs("exports")`、`Part.export(..., "part.step")` 这类相对路径会写进宿主 `lib/`。
+- **`preview(svg=…)` 不再残留 `<target>-wrap.html`**（#73 ②）：wrapper 写到系统临时目录（pid+时间戳+随机名）并在 `finally` 删除，目标目录只剩 PNG。
+- **修正 `run` 拒绝提示**（#73 ③）：去掉 `Import.export`（headless 下 `Import.export([shape], path)` 返回 `None` 且不落盘，脚本仍 `ok:true`），改为 `Part.export([shape], path)`，并注明 Import/Export 模块在 headless 下不落盘；README 同步。
+- **文案与描述**（#73 ④）：`package.json` 描述 30 → 31 个工具；`animate` 的 `steps` 注明夹到 2..240，`frames` 输出注明是「写出的逐帧 PNG 数」（未传 `frames` 目录时为 0，GIF 帧数看 `steps`）。
+- 回归：672 → **677** 断言全过（新增 5 条：script cwd/相对路径落点/结果字段、内联 cwd 不变、preview 无残留 wrapper、拒绝提示、工具数与注册表一致）。
+
 ## 0.50.0
 
 按 2026-12-18 的 #70 复测四条与 #71 功能请求：

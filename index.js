@@ -3917,12 +3917,12 @@ __out = {
 
   tool({
     name: 'cad_studio_run',
-    description: 'Run a FreeCAD Python script in freecadcmd headless. Bind the shape to show to a variable named `scene` (e.g. `scene = Part.makeBox(80,40,10)`) — it is tessellated and published to the CAD Studio panel; the result reports sceneId and published. Put extra data in the `__out` dict (or `__out["scene"]` for full control of parts/instances/colors). Measurement/verification scripts should pass publish:false — otherwise every probe becomes a row in the model list. Pass `script` instead of `code` to run a .py file (workspace-relative or absolute): its sibling modules and `sys`/`os` are importable and `__name__` is "__main__".',
+    description: 'Run a FreeCAD Python script in freecadcmd headless. Bind the shape to show to a variable named `scene` (e.g. `scene = Part.makeBox(80,40,10)`) — it is tessellated and published to the CAD Studio panel; the result reports sceneId and published. Put extra data in the `__out` dict (or `__out["scene"]` for full control of parts/instances/colors). Measurement/verification scripts should pass publish:false — otherwise every probe becomes a row in the model list. Pass `script` instead of `code` to run a .py file (workspace-relative or absolute): it runs with cwd = the script directory (relative paths resolve there; the result reports `script` and `cwd`), its sibling modules and `sys`/`os` are importable, and `__name__` is "__main__".',
     parameters: {
       type: 'object',
       properties: {
         code: { type: 'string', description: 'FreeCAD Python source. Import Part/Import yourself; helpers describe(path)/_mesh(shape) are preloaded.' },
-        script: { type: 'string', description: 'Path to a FreeCAD Python script file (workspace-relative or absolute). Runs the file; sibling .py modules in the script directory and `sys`/`os` are importable, and `__name__` is "__main__". Use either script or code, not both.' },
+        script: { type: 'string', description: 'Path to a FreeCAD Python script file (workspace-relative or absolute). Runs the file with cwd = its directory (relative paths resolve there; result reports `script` and `cwd`); sibling .py modules and `sys`/`os` are importable, and `__name__` is "__main__". Use either script or code, not both.' },
         title: { type: 'string', description: 'Panel title for the published scene.' },
         publish: { type: 'boolean', description: 'Publish the bound shape as a panel scene (default true). Pass false for a probe that only measures.' },
         check: {
@@ -4025,16 +4025,23 @@ __out["files"] = _checks
         }
       }
       if (importFind.length) {
-        return { ok: false, code: 'bad-input', error: `run 只允许这些模块：${[...RUN_IMPORTS].join(', ')}${scriptFile ? '（脚本模式另允许 sys/os 与脚本目录里的 .py 模块）' : ''}。被拒：${[...new Set(importFind)].join(', ')}（FreeCAD 写文件用 Part.export / Import.export；要跑 shell 请用 bash）` }
+        return { ok: false, code: 'bad-input', error: `run 只允许这些模块：${[...RUN_IMPORTS].join(', ')}${scriptFile ? '（脚本模式另允许 sys/os 与脚本目录里的 .py 模块）' : ''}。被拒：${[...new Set(importFind)].join(', ')}（FreeCAD 写文件用 Part.export([shape], path)；Import/Export 模块在 headless 下不落盘；要跑 shell 请用 bash）` }
       }
       if (/__import__\s*\(|importlib/.test(source)) {
         return { ok: false, code: 'bad-input', error: 'run 不允许 __import__/importlib 动态导入：白名单只对 import 语句生效，动态导入会绕过它' }
       }
       let wrapped
+      let scriptCwd = null
       if (scriptFile) {
+        // #73: the worker inherits the DSH process cwd (the install dir), so a
+        // script's relative paths would land in the host's lib/. Run scripts in
+        // their own directory instead; the inline mode keeps the old cwd.
+        scriptCwd = scriptDir || workspaceDir || process.cwd()
         wrapped = `${PRELUDE}
 __name__ = "__main__"
 __file__ = ${JSON.stringify(scriptFile)}
+import os as __cad_os
+__cad_os.chdir(${JSON.stringify(scriptCwd)})
 import sys as __cad_sys
 for __cad_dir in ${JSON.stringify([scriptDir, workspaceDir].filter(Boolean))}:
     if __cad_dir and __cad_dir not in __cad_sys.path:
@@ -4048,9 +4055,15 @@ ${guard}`
         title: args.title,
         publish: args.publish !== false,
       })
-      if (args.publish === false && out && typeof out === 'object') {
-        // The script may still have bound `scene`; make the contract explicit.
-        out.published = false
+      if (out && typeof out === 'object') {
+        if (args.publish === false) {
+          // The script may still have bound `scene`; make the contract explicit.
+          out.published = false
+        }
+        if (scriptFile) {
+          out.script = scriptFile
+          out.cwd = scriptCwd
+        }
       }
       return out
     },
@@ -4668,23 +4681,29 @@ for _n in ("scene", "_shape", "shape", "result"):
     // so a 420 mm sheet comes out ~1587 px wide and a 1200 px window crops it.
     // Wrapping it in an <img> with an explicit CSS width makes the window
     // decide the scale, so "width: 1200" means the whole sheet fits.
-    const wrap = target.replace(/\.png$/i, '') + '-wrap.html'
+    // #73: the wrapper lives in the system temp dir and is removed in a
+    // finally; before, it was left beside the PNG as <name>-wrap.html.
+    const wrap = join(tmpdir(), `cad-studio-preview-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.html`)
     const srcUrl = `file://${resolve(svgPath).replace(/\\/g, '/')}`
     writeFileSync(wrap, `<!doctype html><meta charset="utf-8"><body style="margin:0;overflow:hidden;background:#fff"><img src="${srcUrl}" style="width:${W}px;height:${H}px;display:block"></body>`)
-    const args = ['--headless=new', '--disable-gpu', '--no-sandbox', '--disable-dev-shm-usage',
-      '--hide-scrollbars', '--force-device-scale-factor=1', '--default-background-color=FFFFFFFF',
-      `--window-size=${W},${H}`, `--screenshot=${target}`,
-      `file://${resolve(wrap).replace(/\\/g, '/')}`]
-    const code = await new Promise((done) => {
-      const child = spawn(browser, args, { stdio: 'ignore' })
-      const timer = setTimeout(() => { try { child.kill('SIGKILL') } catch {} done(124) }, 120000)
-      child.on('error', () => { clearTimeout(timer); done(-1) })
-      child.on('exit', (c) => { clearTimeout(timer); done(c ?? -1) })
-    })
-    if (code !== 0 || !existsSync(target)) {
-      return { ok: false, code: 'no_browser', error: `浏览器没有产出截图（exit ${code}，${browser}）` }
+    try {
+      const args = ['--headless=new', '--disable-gpu', '--no-sandbox', '--disable-dev-shm-usage',
+        '--hide-scrollbars', '--force-device-scale-factor=1', '--default-background-color=FFFFFFFF',
+        `--window-size=${W},${H}`, `--screenshot=${target}`,
+        `file://${resolve(wrap).replace(/\\/g, '/')}`]
+      const code = await new Promise((done) => {
+        const child = spawn(browser, args, { stdio: 'ignore' })
+        const timer = setTimeout(() => { try { child.kill('SIGKILL') } catch {} done(124) }, 120000)
+        child.on('error', () => { clearTimeout(timer); done(-1) })
+        child.on('exit', (c) => { clearTimeout(timer); done(c ?? -1) })
+      })
+      if (code !== 0 || !existsSync(target)) {
+        return { ok: false, code: 'no_browser', error: `浏览器没有产出截图（exit ${code}，${browser}）` }
+      }
+      return { ok: true, image: target, width: W, height: H, bytes: statSync(target).size, published: false, browser }
+    } finally {
+      await unlink(wrap).catch(() => {})
     }
-    return { ok: true, image: target, width: W, height: H, bytes: statSync(target).size, published: false, browser }
   }
 
   tool({
@@ -4920,7 +4939,7 @@ __out = {"ok": True, "parts": __parts, "instances": __instances}
         },
         from: { type: 'number', description: 'Start value for the single `joint` (degrees or mm). Default: joint min.' },
         to: { type: 'number', description: 'End value for the single `joint`. Default: joint max.' },
-        steps: { type: 'number', description: 'Number of frames (default 24, min 2, max 240).' },
+        steps: { type: 'number', description: 'Number of frames (default 24, clamped to 2..240).' },
         camera: RENDER_CAMERA_PROPS,
         size: { type: 'string', description: 'Frame size WxH, e.g. "720x540" (default 720x540).' },
         gif: { type: 'string', description: 'Absolute .gif output path. Default: a temp file under the data directory.' },
@@ -4938,7 +4957,7 @@ __out = {"ok": True, "parts": __parts, "instances": __instances}
         properties: {
           ok: { type: 'boolean' },
           gif: { type: 'string' },
-          frames: { type: 'number' },
+          frames: { type: 'number', description: 'Per-frame PNGs written when the optional `frames` directory was given; 0 means none were requested (the GIF still has `steps` frames).' },
           steps: { type: 'number' },
           width: { type: 'number' },
           height: { type: 'number' },
