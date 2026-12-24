@@ -12,28 +12,30 @@
 
 > 需要 FreeCAD（`freecadcmd`）。没有的话插件会给出三步引导 + 一条安装命令，见[安装](#安装)。
 
+## 实测：一句话复刻金属鹈鹕
+
+测试环境里把「最近deepseek-v4.1-flsh有一个很出圈的金属鹈鹕骑钻石自行车的 gif你看看能不能用dsh-cad-studio的建模工具复刻一个」发给会话，模型自己拆件、装配、渲染并交付。左边是会话与交付文件，右边是同一个测试环境里的 CAD 工作室——22 件装配保留在文档里，可直接旋转检查。
+
+![测试环境会话与 CAD 工作室](https://raw.githubusercontent.com/STofone/dsh-cad-studio/main/docs/pelican-session.png)
+
+同一轮产出的 800×800 / 90 帧 POV-Ray 循环 GIF（下图是 480px 预览版；完整版与 STEP、海报在测试工作区 `pelican-pov/out/`）：
+
+![金属鹈鹕骑钻石自行车 GIF](https://raw.githubusercontent.com/STofone/dsh-cad-studio/main/docs/pelican-demo.gif)
+
 ## 目录
 
-- [动一下看看](#动一下看看) · [安装](#安装) · [能力](#能力) · [界面](#界面)
+- [安装](#安装) · [能力](#能力)
 - 建模：[子形状选择器](#子形状选择器) · [增量重算](#增量重算) · [特征挂在面上](#特征挂在面上-atref) · [变量与表达式](#变量与表达式) · [参数说明](#参数说明)
 - 装配：[依赖关系](#依赖关系哪些东西会互相影响) · [装配直接进导出/检查/测量/出图](#装配直接进导出--检查--测量--出图) · [原地重建与体积口径](#原地重建装配deps-的体积口径)
 - 编辑：[脚本模型：patch / revert / 报错行号](#编辑脚本模型的三件省事操作) · [实例旋转中心与 pivot](#实例的旋转绕哪pivot)
 - 数据：[场景几何的二进制传输](#场景几何的二进制传输) · [场景 JSON 协议](#场景-json-协议) · [数据放在哪](#数据放在哪) · [模型文档的网盘视图](#模型文档的网盘视图)
 - 其它：[Windows 支持](#windows-支持) · [已知限制](#已知限制) · [接口约定](#接口约定与踩过的坑) · [开发](#开发) · [修复记录](#修复记录)
 
-## 动一下看看
-
-一枚 4 寸门合页，在面板里拖动关节值，视口实时重摆：
-
-![面板里驱动一个旋转关节](docs/demo-motion.gif)
-
-4 寸门合页：两片页板同平面分居销轴两侧（钢灰 / 青铜），销轴黄铜，0–95° 开合。装配、关节和颜色留在同一个文档里，拖动关节值视口实时重摆。
-
-颜色可以来自 STEP 文件，也可以在装配里指定；在「零件」里点一行会在视口里框出该实例，在「选中项」里能单独改它的颜色、显隐、透明度。
-
 ## 安装
 
 需要本机有 `freecadcmd`（FreeCAD ≥ 0.20）。装插件不等于装 FreeCAD——它是外部程序，200 MB 上下，不随 npm 包分发。Linux / macOS / Windows 都一样：先有 FreeCAD，再让插件找到它。
+
+可选组件：3D 光线追踪出图用到外部 `povray`（POV-Ray 3.7），不装也能用默认光栅渲染。首次使用插件、或用到需要缺失组件的参数时，工具返回值会带 `installGuide`（含 `userPrompt` 让模型询问「需要我帮你安装吗？」与各平台步骤），不会因为缺组件直接终止会话。
 
 装法二选一：
 
@@ -86,11 +88,16 @@ npm 包：<https://www.npmjs.com/package/dsh-cad-studio>（`dsh plugin` / DSH �
 - **面板内引导**：内核缺失时，面板主体不是空白视口，而是三步卡片——① 点「安装 FreeCAD」
   （apt/dnf/pacman/brew/winget/choco 自动识别，非 root 会显示原因与手抄命令）② 装完点「重新检测」
   ③ 装在非标准位置就配 `freecadPath`。装好后面板自动恢复，无需重启。
-- **给 AI 的自检**：`cad_studio_doctor` 返回每一项前置条件的 `ok / detail / fix` 与
+- **给 AI 的自检与安装指引**：`cad_studio_doctor` 返回每一项前置条件的 `ok / detail / fix` 与
   当前能力开关（modeling / assembly / drawing / measure / export / incremental）；
-  `cad_studio_setup` 负责实际安装。**报错先自检**，别把环境问题当成模型问题。
-- **可选能力**：全部随内核可用，没有第二个需要单独安装的可选项；出图（HLR→SVG）、
-  测量、STEP/STL 导出都在进程内完成。若将来引入外部可选件，同样走「状态检测 + 安装引导」。
+  `cad_studio_setup` 负责实际安装（`component:"povray"` 可装可选渲染器：apt/dnf/pacman/brew 有已验证包；Windows 无已验证包，按引导从官网下载并设 `CAD_STUDIO_POVRAY`）。**报错先自检**，别把环境问题当成模型问题。
+- **首次使用与缺组件提醒**：会话里第一次调用任一工具时，若缺 FreeCAD 或可选 POV-Ray，返回值附
+  `installGuide`——`missing`、`userPrompt`（模型应转告用户并询问是否需要帮忙安装）、`note`、逐组件
+  `steps` 与 `canAutoInstall`/`autoInstall`；同一会话只附加一次。用到 `renderer:"povray"` 但缺
+  `povray` 时返回 `unavailable` + `allowed:["raster"]` + `installGuide`，不终止会话，省略 `renderer`
+  仍可用光栅渲染；`env` / `doctor` / `setup` 也带同样的引导。
+- **可选能力**：几何建模、出图、测量仍随内核可用；唯一额外可选件是 POV-Ray（只服务
+  `renderer:"povray"` 的光线追踪出图），缺失时按上面的 `installGuide` 引导安装。
 
 ## 能力
 
@@ -99,47 +106,11 @@ npm 包：<https://www.npmjs.com/package/dsh-cad-studio>（`dsh plugin` / DSH �
 | 建模 | 声明式特征（box / cylinder / sphere / cone / torus / extrude / revolve / loft / sweep / fuse / cut / common / fillet / chamfer / shell / pattern / translate / rotate / mirror），草图 + 约束驱动，拔模挤出；也可以 `cad_studio_run` 直接跑任意 FreeCAD Python（`script` 传工作区脚本路径：cwd 为脚本目录、可导入同级 `.py` 模块与 `sys`/`os`；内联代码仍只允许 Part/Import/Mesh 等建模模块） |
 | 模型文档 | `cad_studio_doc` 两种模型：`script`（自由脚本）与 `features`（特征图）。改一条特征整表重算、失败整表回滚；支持改名、复制、`from:"…/x.step"` 把已有 STEP 变成可编辑文档 |
 | 装配 | `cad_studio_assembly` 按 STEP 文件引用零件，同名原地重建保住关节/mate/外观；`joint` / `mate` / `drive` / `explode` 做运动与爆炸图；`deps` 管来源文件（漂移检测、relink、rebuild、prune） |
-| 出图 | `sheet`（图框 + 标题栏 + 三视图 + 尺寸 + 标准比例，A4/A3/A2，可出 DXF；装配出 BOM 明细表 + 球标，单件出孔位中心线与 `4×Ø6 通孔` 标注）、`preview`（把出图渲成 PNG，agent 自己先看一眼；`source/model/assembly` 直接出图，`width` 是整张图的像素宽）、`section`（截面，孔取负）、`unfold`（板材展开图 DXF/SVG）、`export`（STEP/STL/BREP/IGES）、`mesh`（打印网格：去重/补洞/减面）、`render`（3D 着色 PNG：`camera{azimuth,elevation,distance,target,fov}`、`size`，默认自动取景；装配按实例着色）、`animate`（驱动关节出逐帧 PNG 与循环 GIF：`joint`/`from`/`to`/`steps`/`fps`/`frames`/`gif`） |
-| 检查 | `check`（有效实体 / 外壳闭合 / 边界边与非流形边 / 体积 / 问题清单）、`measure`（体积/面积/包围盒/质心/按密度算质量）、`env` / `doctor` / `setup`（运行时自检与一键装 FreeCAD） |
+| 出图 | `sheet`（图框 + 标题栏 + 三视图 + 尺寸 + 标准比例，A4/A3/A2，可出 DXF；装配出 BOM 明细表 + 球标，单件出孔位中心线与 `4×Ø6 通孔` 标注）、`preview`（把出图渲成 PNG，agent 自己先看一眼；`source/model/assembly` 直接出图，`width` 是整张图的像素宽）、`section`（截面，孔取负）、`unfold`（板材展开图 DXF/SVG）、`export`（STEP/STL/BREP/IGES）、`mesh`（打印网格：去重/补洞/减面）、`render`（3D 着色 PNG：`camera{azimuth,elevation,distance,target,fov}`、`size`，默认自动取景；装配按实例着色；可选 `renderer:"povray"` 走 POV-Ray 光线追踪，配 `lighting`/`quality`/`floor`）、`animate`（驱动关节出逐帧 PNG 与循环 GIF：`joint`/`from`/`to`/`steps`/`fps`/`frames`/`gif`；同样支持 `renderer:"povray"`，帧色表 256 色） |
+| 检查 | `check`（有效实体 / 外壳闭合 / 边界边与非流形边 / 体积 / 问题清单）、`measure`（体积/面积/包围盒/质心/按密度算质量）、`env` / `doctor` / `setup`（运行时自检与一键装 FreeCAD；`setup component:"povray"` 装/查可选 POV-Ray；缺组件时结果带 `installGuide`） |
 | 场景 | `+` 菜单里每一行右侧有 `×` | 点一次变「删?」，再点一次删掉这一行与它的缓存（`scenes/scene-N.json`/`.dcs`）；模型文档不动，重新打开或重建即可回来。重复行也会在列表首次加载时自动折叠 |
 | 协作 | `changes` 改动账本 + 写前守卫（人改过之后会话的写会被拒一次，带 `ifRev` 或 `force` 才覆盖）、跨重启的文档撤销、`scene`（场景列表/删除/改名/prune）、`legacy`（只读列出旧 dsh-cad 文档） |
 | 面板 | 多页签（上限 5，各自记住相机与配色）、点选联动、色块换色、显隐 / 透明度 / 线框 / 隔离、标准视图与重新取景、网格 / 轮廓 / 光影、零件树、操作历史、文档网盘视图、参数说明悬浮卡 |
-
-## 界面
-
-**整窗（真实建模会话）**：左侧是会话里用 `cad_studio_*` 建「金属鹈鹕骑钻石自行车」的过程，右侧是 CAD 工作室面板里的建模结果（scene-26，8 个零件 / 10 个实例 / 3 个 revolute 关节，1600×1000）。
-
-![整窗：真实建模会话与右侧 CAD 工作室面板](https://raw.githubusercontent.com/STofone/dsh-cad-studio/main/docs/window.png)
-
-其余图都来自一个**测试实例**（合成的 `体验_特征 / 体验_参数化 / 体验_装配` 三个演示模型），并且**只截取面板元素**——图里没有真实工作区、会话或文件路径。
-
-**装配 + 视口**：零件按实例配色，左侧图标条、页签、坐标轴、网格、等轴视图。
-
-![装配与视口](https://raw.githubusercontent.com/STofone/dsh-cad-studio/main/docs/preview.png)
-
-**选中项**：视口点选 ↔ 列表联动；点颜色方块直接换色（色块旁显示当前 hex）、显隐、透明度、隔离、线框、副本同透明度、重置。
-
-![选中项](https://raw.githubusercontent.com/STofone/dsh-cad-studio/main/docs/props.png)
-
-**声明式特征**：一条特征一行，改数值即整表重算；眼睛跳过该步，↑↓ 调顺序，× 删除。
-
-![特征列表](https://raw.githubusercontent.com/STofone/dsh-cad-studio/main/docs/features.png)
-
-**参数化脚本**：改 `params` 就重跑脚本，原地更新同一个场景（不新增模型行）。
-
-![参数](https://raw.githubusercontent.com/STofone/dsh-cad-studio/main/docs/params.png)
-
-**关节与爆炸**：每个关节都有数值框（可精确输入 0°）、归零按钮和滑杆；爆炸图一个滑杆。
-
-![关节与爆炸](https://raw.githubusercontent.com/STofone/dsh-cad-studio/main/docs/motion.png)
-
-**多页签**：最多 5 个模型页签，各自记住相机与配色；`+` 新增页签，文件夹图标切换当前页签。
-
-![多页签](https://raw.githubusercontent.com/STofone/dsh-cad-studio/main/docs/tabs.png)
-
-图标条（4× 放大）各按钮的含义：立方体=零件、台阶=特征、滑杆=选中项、环形箭头=运动、相机=视图、文件夹=模型、ⓘ=信息；尾部的表盘箭头是**操作历史**（0.27 起，把每一步外观改动列成一行，可点回任意一步）。
-
-<img src="https://raw.githubusercontent.com/STofone/dsh-cad-studio/main/docs/rail.png" width="58" alt="图标条">
 
 ## 子形状选择器
 
@@ -402,6 +373,7 @@ ok 模型目录: 跟随会话工作区（<cwd>/cad-models）
 - **出图自己拼 SVG**：FreeCAD 0.20/1.x 的 headless TechDraw 没有「导出整页 PDF/SVG」，所以 `sheet` / `drawing` 是我们按 HLR 片段 + 图框自己排的；标注能力比正式制图模块简单。
 - **装配是文件级引用**，没有文件监视器：改了零件要重跑装配才看得到（或开 `follow:true` 让它盯文件）。
 - **STL/OBJ 导入**需要 FreeCAD ≥ 0.21（0.20 缺 `MeshPart.meshToShape`）；DXF 可以读线框。
+- **内置渲染是预览级**：`render`/`animate` 的默认 `renderer:"raster"` 是逐三角平面着色 + 单方向光的软件光栅（无阴影/反射）；需要柔光阴影与反射地板时传 `renderer:"povray"`，插件会 spawn 外部 `povray`（PATH 里或 `CAD_STUDIO_POVRAY` 指定；本机没装时返回 `unavailable` 与 `installGuide`，不影响默认路径）。POV 场景由插件直接从同一批世界坐标网格生成，不加载 FreeCAD addon，也不新增工具；POV 动画的 GIF 用 256 色表，默认光栅 GIF 仍是 16 色表。首次使用任一工具时若缺 FreeCAD 或 POV-Ray，返回值也会带 `installGuide`（`userPrompt` 请模型询问用户是否安装，不视为失败）。
 
 ## 错误码与可执行答案
 
@@ -417,6 +389,8 @@ ok 模型目录: 跟随会话工作区（<cwd>/cad-models）
 | `assembly_incomplete` | 装配重建少放了实例，或导出时装配记录缺来源文件/零件文件不可读 | — | 重建结果 `incomplete:true` 后再 `export` |
 | `scene_model` | 场景内容不是可建模的模型（模型文档里没有可发布的几何） | — | — |
 | `no_browser` | `cad_studio_preview` 找不到 msedge/chrome/chromium（或浏览器没产出截图）；设 `CAD_STUDIO_BROWSER` 或安装浏览器重试 | — | `cad_studio_preview {source:"a.step"}` |
+| `unavailable` | 需要的可选外部程序不存在：`renderer:"povray"` 找不到 `povray`（设 `CAD_STUDIO_POVRAY` 或安装 POV-Ray 3.7），或 `setup install` 无法装 FreeCAD；结果带 `installGuide` 询问用户是否帮忙安装 | `allowed`（POV 渲染器缺失时为 `["raster"]`）、`installGuide` | `cad_studio_render {assembly:"…", renderer:"povray"}` |
+| `render_failed` | `povray` 进程退出非 0、输出无法解析或单帧渲染超时（180 秒） | `stderr`（尾部） | `cad_studio_render {assembly:"…", renderer:"povray", quality:"high"}` |
 | `kernel_failed` | FreeCAD 内核执行失败/超时/脚本抛异常/读不出实体（`check` 的「没有实体」归 `bad-input`，真正的内核异常仍归这里） | `stderr`/`traceback`/`timedOut`/`line` | `cad_studio_run {code:"raise ValueError('boom')"}` |
 | `conflict` | 写冲突、参数合并/替换锚点歧义（`none`/`multiple`）、无可撤销操作、**写文件工具目标已存在且未传 `overwrite:true`**、持久化文件 `schemaVersion` 高于当前支持版本 | `candidates`（冲突的目标文件） | `cad_studio_export {source:"a.step", target:"已存在.step"}`；`cad_studio_doc {action:"patch", find:"x"}` 命中多处 |
 | `internal` | 未归类异常（兜底）；出现即应提 issue 并带调用参数 | — | — |
@@ -477,7 +451,7 @@ ok 模型目录: 跟随会话工作区（<cwd>/cad-models）
 ## 开发
 
 ```bash
-# 672 条回归：无浏览器，stub cordis ctx 直接调工具（约 3 分钟）
+# 686 条回归：无浏览器，stub cordis ctx 直接调工具（约 3 分钟）
 # TMPDIR 必须是「新的空目录」：harness 把 dataDir 隔离到 $TMPDIR/data，
 # 复用同一个目录会把上一轮的场景/装配带进来，计数类断言就会假失败。
 rm -rf /tmp/cad-h && mkdir -p /tmp/cad-h && TMPDIR=/tmp/cad-h node test/harness.mjs
