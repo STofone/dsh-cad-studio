@@ -6,6 +6,7 @@
  *   node /workspace/cad-studio/test/harness.mjs
  */
 import { readFile, writeFile } from 'node:fs/promises'
+import { inflateSync as zlibInflateSync } from 'node:zlib'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -3493,9 +3494,14 @@ for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [di
 // ---- 8s. #70 (4 items) + #71 (render / animate / run script) ---------------
 {
   const local = new Map()
-  const c = { logger: ctx.logger, effect: (fn) => fn(), get: () => undefined, webServer: { register: () => () => {} },
+  let captureRoute = null
+  const c = { logger: ctx.logger, effect: (fn) => fn(), get: () => undefined,
+    webServer: { register: ({ path, handler: h }) => { if (path === '/cad-studio') captureRoute = h; return () => {} } },
     tools: { register: (d) => { local.set(d.name, d); return () => {} } } }
   apply(c, { modelsDir: join(TMPROOT, 'schema-models'), dataDir: DATA_DIR })
+  // This block gets its own apply (the top-level ctx is disposed by now); expose
+  // its route so loadSceneGeom can read solved instance placements.
+  handler = captureRoute
   const callL = async (name, args, exec) => {
     const def = local.get('cad_studio_' + name)
     if (!def) throw new Error('tool not registered: ' + name)
@@ -3629,6 +3635,247 @@ for (const d of disposed.reverse()) { try { d() } catch (e) { console.log('  [di
       anim.ok === true && gif.subarray(0, 6).toString('ascii') === 'GIF89a' && gif.includes(Buffer.from('NETSCAPE2.0'))
       && anim.steps === 8 && anim.frames === 8 && f0.length > 0 && f3.length > 0 && !f0.equals(f3),
       JSON.stringify({ ok: anim.ok, steps: anim.steps, frames: anim.frames, bytes: gif.length }))
+    ok('animate: legacy from/to keeps once/linear defaults',
+      anim.ok === true && anim.loop === 'once' && anim.easing === 'linear', JSON.stringify({ loop: anim.loop, easing: anim.easing }))
+
+    // goal: joint hierarchy (parent chain) + keyframe timeline (keys/easing/loop)
+    {
+      const mkStep = async (name, size) => {
+        const p = join(TMPROOT, `r71-${name}.step`)
+        await callL('run', { code: `import Part\nPart.makeBox(${size}).exportStep(${JSON.stringify(p)})`, publish: false, check: [p] })
+        return p
+      }
+      const baseStep = await mkStep('hbase', '30, 20, 10')
+      const rodStep = await mkStep('hrod', '10, 10, 40')
+      const hier = await callL('assembly', {
+        title: 'r71-hier',
+        parts: [{ name: 'base', path: baseStep }, { name: 'rod', path: rodStep }],
+        instances: [{ name: 'arm', part: 'base', at: [0, 0, 0] }, { name: 'hand', part: 'rod', at: [100, 0, 0] }],
+        joints: [
+          { id: 'shoulder', instance: 'hand', type: 'revolute', axis: [0, 0, 1], origin: [60, 0, 0], min: -180, max: 180, value: 0 },
+          { id: 'elbow', instance: 'arm', type: 'revolute', axis: [0, 0, 1], origin: [0, 0, 0], min: -180, max: 180, value: 0, parent: 'shoulder' },
+        ],
+      })
+      const hrows = await callL('joint', { action: 'list', assembly: hier.assembly })
+      ok('joint hierarchy: parent is stored, listed and returned',
+        hier.ok === true && hier.joints === 2 && hrows.joints?.find((j) => j.id === 'elbow')?.parent === 'shoulder' && !hrows.joints?.find((j) => j.id === 'shoulder')?.parent,
+        JSON.stringify({ ok: hier.ok, err: hier.error, rows: hrows.joints }).slice(0, 260))
+      const h0 = await loadSceneGeom(hier.sceneId)
+      const hand0 = h0.instances.find((i) => i.name === 'hand')
+      const arm0 = h0.instances.find((i) => i.name === 'arm')
+      const moved = await callL('drive', { assembly: hier.assembly, joint: 'shoulder', value: 90 })
+      const h1 = await loadSceneGeom(moved.sceneId)
+      const hand1 = h1.instances.find((i) => i.name === 'hand')
+      const arm1 = h1.instances.find((i) => i.name === 'arm')
+      // shoulder pivot [60,0,0], +90 about Z: hand base [100,0,0] → [60,40,0];
+      // arm base [0,0,0] → [60,-60,0]; both rotations follow the parent.
+      ok('joint hierarchy: driving the parent carries the child instance through the pivot',
+        moved.ok === true && near(hand1.translate[0], 60, 1e-3) && near(hand1.translate[1], 40, 1e-3) && near(hand1.translate[2], 0, 1e-3)
+        && near(arm1.translate[0], 60, 1e-3) && near(arm1.translate[1], -60, 1e-3)
+        && JSON.stringify(hand1.rot) !== JSON.stringify(hand0.rot) && JSON.stringify(arm1.rot) !== JSON.stringify(arm0.rot),
+        JSON.stringify({ hand0: hand0.translate, hand1: hand1.translate, arm1: arm1.translate, arm0: arm0.rot, arm1: arm1.rot }).slice(0, 260))
+      const elbow = await callL('drive', { assembly: hier.assembly, joint: 'elbow', value: 45 })
+      const h2 = await loadSceneGeom(elbow.sceneId)
+      ok('joint hierarchy: driving the child moves only its own instance',
+        elbow.ok === true && JSON.stringify(h2.instances.find((i) => i.name === 'hand')) === JSON.stringify(hand1)
+        && JSON.stringify(h2.instances.find((i) => i.name === 'arm').rot) !== JSON.stringify(arm1.rot),
+        JSON.stringify({ hand2: h2.instances.find((i) => i.name === 'hand').rot, arm2: h2.instances.find((i) => i.name === 'arm').rot }).slice(0, 200))
+      const saved = JSON.parse(readFileSync(join(DATA_DIR, 'state.json'), 'utf8'))
+      const savedAsm = (saved.assemblies ?? []).find((a) => a.id === hier.assembly)
+      ok('joint hierarchy: state.json persists parent',
+        savedAsm?.joints?.find((j) => j.id === 'elbow')?.parent === 'shoulder', JSON.stringify(savedAsm?.joints ?? null).slice(0, 160))
+
+      const lift = await callL('assembly', {
+        title: 'r71-lift',
+        parts: [{ name: 'base', path: baseStep }, { name: 'rod', path: rodStep }],
+        instances: [{ name: 'a', part: 'base', at: [0, 0, 0] }, { name: 'b', part: 'rod', at: [50, 0, 0] }],
+        joints: [
+          { id: 'lift', instance: 'a', type: 'linear', axis: [0, 0, 1], min: -20, max: 20, value: 0 },
+          { id: 'spin', instance: 'b', type: 'revolute', axis: [0, 1, 0], min: -180, max: 180, value: 0, parent: 'lift' },
+        ],
+      })
+      const lifted = await callL('drive', { assembly: lift.assembly, joint: 'lift', value: 5 })
+      const lscene = await loadSceneGeom(lifted.sceneId)
+      ok('joint hierarchy: a linear parent slides both instances',
+        lifted.ok === true && near(lscene.instances.find((i) => i.name === 'a').translate[2], 5, 1e-3)
+        && near(lscene.instances.find((i) => i.name === 'b').translate[2], 5, 1e-3)
+        && near(lscene.instances.find((i) => i.name === 'b').translate[0], 50, 1e-3),
+        JSON.stringify(lscene.instances.map((i) => [i.name, i.translate])).slice(0, 160))
+
+      const badParent = await callL('joint', { action: 'set', assembly: hier.assembly, id: 'orphan', instance: 'arm', parent: 'ghost' })
+      ok('joint hierarchy: unknown parent is bad-input with available[]',
+        badParent.ok === false && badParent.code === 'bad-input' && /父关节不存在/.test(String(badParent.error)) && Array.isArray(badParent.available), JSON.stringify(badParent).slice(0, 160))
+      const selfParent = await callL('joint', { action: 'set', assembly: hier.assembly, id: 'selfparent', instance: 'arm', parent: 'selfparent' })
+      ok('joint hierarchy: self-parent is rejected', selfParent.ok === false && /自己/.test(String(selfParent.error)), String(selfParent.error))
+      const cycle = await callL('joint', { action: 'set', assembly: hier.assembly, id: 'shoulder', instance: 'hand', type: 'revolute', axis: [0, 0, 1], origin: [60, 0, 0], parent: 'elbow' })
+      ok('joint hierarchy: a cycle is rejected before mutating', cycle.ok === false && /成环/.test(String(cycle.error)), String(cycle.error))
+      const still = await callL('joint', { action: 'list', assembly: hier.assembly })
+      ok('joint hierarchy: failed reparent leaves the chain intact',
+        still.joints.find((j) => j.id === 'shoulder').parent === undefined && still.joints.find((j) => j.id === 'elbow').parent === 'shoulder',
+        JSON.stringify(still.joints).slice(0, 160))
+      const dup = await callL('joint', { action: 'set', assembly: hier.assembly, id: 'extra', instance: 'hand', type: 'revolute', parent: 'elbow' })
+      ok('joint hierarchy: a second joint on one instance is rejected', dup.ok === false && /每个实例只能有一个关节/.test(String(dup.error)), String(dup.error))
+      const rmParent = await callL('joint', { action: 'remove', assembly: hier.assembly, joint: 'shoulder' })
+      ok('joint hierarchy: removing a parent with children is a conflict naming them', rmParent.ok === false && rmParent.code === 'conflict' && /elbow/.test(String(rmParent.error)), JSON.stringify(rmParent).slice(0, 160))
+      const flat = await callL('joint', { action: 'set', assembly: hier.assembly, joint: 'elbow', instance: 'arm', type: 'revolute', axis: [0, 0, 1], origin: [0, 0, 0] })
+      const afterFlat = await callL('joint', { action: 'remove', assembly: hier.assembly, joint: 'shoulder' })
+      ok('joint hierarchy: clearing parent lets the old parent be removed',
+        flat.ok === true && flat.joint.parent === undefined && afterFlat.ok === true, JSON.stringify({ flat: flat.joint, rm: afterFlat.error }).slice(0, 200))
+
+      const animDir = join(TMPROOT, 'r71-anim-keys')
+      rmSync(animDir, { recursive: true, force: true })
+      const play = async (tag, args) => {
+        const fdir = join(animDir, tag)
+        mkdirSync(fdir, { recursive: true })
+        const r = await callL('animate', { assembly: 'r71-asm', joint: 'crank', frames: fdir, size: '160x120', steps: 5, ...args })
+        const n = Number(r.steps) || 5
+        const fr = []
+        for (let k = 0; k < n; k += 1) {
+          const fp = join(fdir, `frame-${String(k).padStart(3, '0')}.png`)
+          fr.push(existsSync(fp) ? readFileSync(fp) : Buffer.alloc(0))
+        }
+        return { r, fr }
+      }
+      // peak 90° (180° is visually identical on r71's symmetric box, so it
+      // cannot prove the middle frame differs from the endpoints).
+      const tri = await play('tri', { keys: [{ t: 0, value: 0 }, { t: 0.5, value: 90 }, { t: 1, value: 0 }] })
+      ok('animate keys: three keyframes interpolate through the middle and return',
+        tri.r.ok === true && tri.r.steps === 5 && tri.r.loop === 'once' && tri.fr.every((b) => b.length > 0)
+        && tri.fr[0].equals(tri.fr[4]) && tri.fr[1].equals(tri.fr[3]) && !tri.fr[0].equals(tri.fr[2]),
+        JSON.stringify({ ok: tri.r.ok, err: tri.r.error, steps: tri.r.steps }).slice(0, 200))
+      const eased = await play('eased', { keys: [{ t: 0, value: 0 }, { t: 1, value: 100 }], easing: 'ease-in' })
+      const ref25 = await play('ref25', { from: 0, to: 25, steps: 3 })
+      ok('animate easing: ease-in squares the midpoint (frame2 = 25 of 0..100)',
+        eased.r.ok === true && eased.r.easing === 'ease-in' && ref25.r.ok === true
+        && eased.fr[2].equals(ref25.fr[2]) && !eased.fr[2].equals((await play('lin50', { from: 0, to: 50, steps: 3 })).fr[2]),
+        JSON.stringify({ ok: eased.r.ok, easing: eased.r.easing, err: eased.r.error }).slice(0, 200))
+      const pp = await play('pp', { from: 0, to: 100, loop: 'pingpong' })
+      ok('animate loop pingpong: 0→1→0 without a duplicated endpoint',
+        pp.r.ok === true && pp.r.loop === 'pingpong'
+        && pp.fr[1].equals(pp.fr[4]) && pp.fr[2].equals(pp.fr[3]) && !pp.fr[0].equals(pp.fr[2]),
+        JSON.stringify({ ok: pp.r.ok, loop: pp.r.loop, err: pp.r.error }).slice(0, 200))
+      const rp = await play('repeat', { from: 0, to: 360, loop: 'repeat' })
+      ok('animate loop repeat: a full cycle in steps frames, last frame still moving',
+        rp.r.ok === true && rp.r.loop === 'repeat' && rp.fr.every((b) => b.length > 0) && !rp.fr[0].equals(rp.fr[3]),
+        JSON.stringify({ ok: rp.r.ok, loop: rp.r.loop, err: rp.r.error }).slice(0, 200))
+
+      const badEase = await callL('animate', { assembly: 'r71-asm', joint: 'crank', from: 0, to: 10, steps: 2, easing: 'bounce' })
+      ok('animate easing: unknown name is bad-input with allowed[]',
+        badEase.ok === false && badEase.code === 'bad-input' && Array.isArray(badEase.allowed) && badEase.allowed.includes('linear') && badEase.allowed.includes('ease-in'),
+        JSON.stringify(badEase).slice(0, 160))
+      const badLoop = await callL('animate', { assembly: 'r71-asm', joint: 'crank', from: 0, to: 10, steps: 2, loop: 'bounce' })
+      ok('animate loop: unknown mode is bad-input with allowed[]',
+        badLoop.ok === false && badLoop.code === 'bad-input' && Array.isArray(badLoop.allowed) && badLoop.allowed.includes('repeat'), JSON.stringify(badLoop).slice(0, 160))
+      const badOrder = await callL('animate', { assembly: 'r71-asm', joint: 'crank', keys: [{ t: 0.5, value: 0 }, { t: 0.5, value: 10 }], steps: 2 })
+      ok('animate keys: non-increasing t is rejected', badOrder.ok === false && badOrder.code === 'bad-input' && /严格递增/.test(String(badOrder.error)), String(badOrder.error).slice(0, 120))
+      const keyAndTo = await callL('animate', { assembly: 'r71-asm', joint: 'crank', keys: [{ t: 0, value: 0 }, { t: 1, value: 10 }], from: 0, to: 10, steps: 2 })
+      ok('animate keys: keys together with from/to is rejected', keyAndTo.ok === false && keyAndTo.code === 'bad-input' && /同时用/.test(String(keyAndTo.error)), String(keyAndTo.error).slice(0, 120))
+      const badRange = await callL('animate', { assembly: 'r71-asm', joint: 'crank', keys: [{ t: 0, value: 0 }, { t: 1.5, value: 10 }], steps: 2 })
+      ok('animate keys: t outside 0..1 is rejected', badRange.ok === false && badRange.code === 'bad-input' && /0\.\.1/.test(String(badRange.error)), String(badRange.error).slice(0, 120))
+    }
+
+    // Optional POV-Ray renderer: same render/animate tools, one parameter.
+    {
+      const badRenderer = await callL('render', { assembly: 'r71-asm', output: join(TMPROOT, 'r71-bad-renderer.png'), size: '64x64', renderer: 'cycles' })
+      ok('render renderer: an unknown renderer is bad-input with allowed[]',
+        badRenderer.ok === false && badRenderer.code === 'bad-input' && Array.isArray(badRenderer.allowed) && badRenderer.allowed.includes('povray'),
+        JSON.stringify(badRenderer).slice(0, 160))
+
+      const oldPovEnv = process.env.CAD_STUDIO_POVRAY
+      process.env.CAD_STUDIO_POVRAY = join(TMPROOT, 'no-such-povray-binary')
+      const missPov = await callL('render', { assembly: 'r71-asm', output: join(TMPROOT, 'r71-pov-missing.png'), size: '64x64', renderer: 'povray' })
+      if (oldPovEnv === undefined) delete process.env.CAD_STUDIO_POVRAY
+      else process.env.CAD_STUDIO_POVRAY = oldPovEnv
+      ok('render povray: a missing povray binary is unavailable, not a crash',
+        missPov.ok === false && missPov.code === 'unavailable' && !existsSync(join(TMPROOT, 'r71-pov-missing.png')),
+        JSON.stringify(missPov).slice(0, 160))
+      ok('render povray: missing binary carries install guidance asking the user',
+        missPov.installGuide && Array.isArray(missPov.installGuide.missing) && missPov.installGuide.missing.includes('povray')
+        && /需要我帮你安装吗/.test(missPov.installGuide.userPrompt || '')
+        && missPov.installGuide.actions?.povray?.steps?.length > 0,
+        JSON.stringify(missPov.installGuide).slice(0, 200))
+
+      const povExe = process.env.CAD_STUDIO_POVRAY || (__binSearch.commandExists('povray') ? 'povray' : null)
+      if (!povExe) {
+        console.log('NOTE  povray is not installed here; POV-Ray rendering cases skipped (install povray to enable)')
+      } else {
+        const decodeColours = (buf, w, h) => {
+          const idat = []
+          for (let p = 8; p + 8 <= buf.length;) {
+            const len = buf.readUInt32BE(p), type = buf.toString('ascii', p + 4, p + 8)
+            if (type === 'IDAT') idat.push(buf.subarray(p + 8, p + 8 + len))
+            p += 12 + len
+          }
+          const raw = zlibInflateSync(Buffer.concat(idat))
+          const seen = new Set()
+          for (let y = 0; y < h; y += 1) {
+            const row = y * (w * 3 + 1) + 1
+            for (let x = 0; x < w; x += 1) seen.add(`${raw[row + x * 3]},${raw[row + x * 3 + 1]},${raw[row + x * 3 + 2]}`)
+          }
+          return seen.size
+        }
+        const povPng = join(TMPROOT, 'r71-pov.png')
+        const pr = await callL('render', { assembly: 'r71-asm', output: povPng, size: '320x240', renderer: 'povray', quality: 'draft', lighting: 'dramatic' })
+        const pBuf = pr.ok ? readFileSync(povPng) : Buffer.alloc(0)
+        const shades = pBuf.length > 8 ? decodeColours(pBuf, 320, 240) : 0
+        ok('render povray: ray-traced PNG with smooth shading and a fixed camera',
+          pr.ok === true && pr.renderer === 'povray' && pBuf.subarray(0, 8).toString('hex') === '89504e470d0a1a0a'
+          && pBuf.readUInt32BE(16) === 320 && pBuf.readUInt32BE(20) === 240 && pr.triangles > 0
+          && pr.camera && Array.isArray(pr.camera.position) && shades > 200,
+          JSON.stringify({ ok: pr.ok, reason: pr.error, tri: pr.triangles, bytes: pBuf.length, shades }).slice(0, 240))
+
+        const povGif = join(TMPROOT, 'r71-pov.gif')
+        const povFrames = join(TMPROOT, 'r71-pov-frames')
+        const pa = await callL('animate', { assembly: 'r71-asm', joint: 'crank', from: 0, to: 360, steps: 3, gif: povGif, frames: povFrames, size: '160x120', renderer: 'povray', quality: 'draft', overwrite: true })
+        const pGif = pa.ok ? readFileSync(povGif) : Buffer.alloc(0)
+        const pf0 = existsSync(join(povFrames, 'frame-000.png')) ? readFileSync(join(povFrames, 'frame-000.png')) : Buffer.alloc(0)
+        const pf1 = existsSync(join(povFrames, 'frame-001.png')) ? readFileSync(join(povFrames, 'frame-001.png')) : Buffer.alloc(0)
+        ok('animate povray: GIF + frames from ray-traced poses, and they move',
+          pa.ok === true && pa.renderer === 'povray' && pGif.subarray(0, 6).toString('ascii') === 'GIF89a'
+          && pGif.includes(Buffer.from('NETSCAPE2.0')) && pa.steps === 3 && pa.frames === 3
+          && pf0.length > 0 && pf1.length > 0 && !pf0.equals(pf1),
+          JSON.stringify({ ok: pa.ok, reason: pa.error, steps: pa.steps, frames: pa.frames, bytes: pGif.length }).slice(0, 240))
+      }
+    }
+
+    // install guidance: first use, missing deps, doctor, setup, env
+    {
+      const oldPov = process.env.CAD_STUDIO_POVRAY
+      process.env.CAD_STUDIO_POVRAY = join(TMPROOT, 'definitely-no-povray')
+      try {
+        const docD = await callL('doctor', {})
+        const docText = local.get('cad_studio_doctor').output.render({}, docD).map((p) => p.text ?? '').join('\n')
+        ok('doctor: optional POV-Ray check, install guide in result and text',
+          Array.isArray(docD.checks) && docD.checks.some((l) => /POV-Ray/.test(l) && /^warn /.test(l))
+          && docD.ready === true
+          && docD.installGuide && docD.installGuide.missing.includes('povray')
+          && /需要我帮你安装吗/.test(docD.installGuide.userPrompt || '')
+          && /安装提醒：/.test(docText) && /POV-Ray/.test(docText),
+          JSON.stringify({ checks: docD.checks, guide: docD.installGuide?.missing }).slice(0, 260))
+        const setupP = await callL('setup', { action: 'check', component: 'povray' })
+        ok('setup povray check: reports missing + install guidance and a command',
+          setupP.ok !== false && setupP.component === 'povray' && setupP.available === false
+          && setupP.installGuide && setupP.installGuide.missing.includes('povray')
+          && Array.isArray(setupP.installGuide.actions?.povray?.steps) && setupP.installGuide.actions.povray.steps.length > 0,
+          JSON.stringify({ available: setupP.available, guide: setupP.installGuide?.missing, command: setupP.command }).slice(0, 220))
+        const envP = await callL('env', {})
+        ok('env: exposes optional POV-Ray state and install guide when missing',
+          envP.povray === false && envP.povrayBinary === '' && envP.installGuide?.missing?.includes('povray'),
+          JSON.stringify({ povray: envP.povray, binary: envP.povrayBinary, guide: envP.installGuide?.missing }).slice(0, 180))
+        const firstExec = { agent: { session: { id: 'first-use-guide-session' } } }
+        const sceneFirst = await callL('scene', { action: 'list' }, firstExec)
+        const sceneSecond = await callL('scene', { action: 'list' }, firstExec)
+        ok('first use: install guide is attached once per session and asks the user',
+          sceneFirst.installGuide && sceneFirst.installGuide.missing.includes('povray')
+          && /需要我帮你安装吗/.test(sceneFirst.installGuide.userPrompt || '')
+          && /不要把它当失败/.test(sceneFirst.installGuide.note || '')
+          && sceneSecond.installGuide === undefined,
+          JSON.stringify({ first: sceneFirst.installGuide?.missing, second: sceneSecond.installGuide }).slice(0, 220))
+      } finally {
+        if (oldPov === undefined) delete process.env.CAD_STUDIO_POVRAY
+        else process.env.CAD_STUDIO_POVRAY = oldPov
+      }
+    }
 
     // #71 part 2: run a script file with sibling module imports + sys/os
     const ws = join(TMPROOT, 'r71-ws')

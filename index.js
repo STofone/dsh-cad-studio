@@ -84,17 +84,23 @@ function freecadVersion(bin) {
 
 /** Package managers we know how to drive; the first present one wins. */
 const PACKAGERS = [
-  { id: 'apt', platform: 'linux', probe: '/usr/bin/apt-get', cmd: 'apt-get', args: ['install', '-y', '--no-install-recommends', 'freecad'], update: ['update'], hint: 'apt install freecad' },
-  { id: 'dnf', platform: 'linux', probe: '/usr/bin/dnf', cmd: 'dnf', args: ['install', '-y', 'freecad'], update: null, hint: 'dnf install freecad' },
-  { id: 'pacman', platform: 'linux', probe: '/usr/bin/pacman', cmd: 'pacman', args: ['-S', '--noconfirm', 'freecad'], update: null, hint: 'pacman -S freecad' },
-  { id: 'brew', platform: 'darwin', probe: '/opt/homebrew/bin/brew', cmd: 'brew', args: ['install', '--cask', 'freecad'], update: null, hint: 'brew install --cask freecad' },
+  { id: 'apt', platform: 'linux', probe: '/usr/bin/apt-get', cmd: 'apt-get', args: ['install', '-y', '--no-install-recommends', 'freecad'], update: ['update'], hint: 'apt install freecad',
+    povray: { args: ['install', '-y', '--no-install-recommends', 'povray'], hint: 'apt install povray' } },
+  { id: 'dnf', platform: 'linux', probe: '/usr/bin/dnf', cmd: 'dnf', args: ['install', '-y', 'freecad'], update: null, hint: 'dnf install freecad',
+    povray: { args: ['install', '-y', 'povray'], hint: 'dnf install povray' } },
+  { id: 'pacman', platform: 'linux', probe: '/usr/bin/pacman', cmd: 'pacman', args: ['-S', '--noconfirm', 'freecad'], update: null, hint: 'pacman -S freecad',
+    povray: { args: ['-S', '--noconfirm', 'povray'], hint: 'pacman -S povray' } },
+  { id: 'brew', platform: 'darwin', probe: '/opt/homebrew/bin/brew', cmd: 'brew', args: ['install', '--cask', 'freecad'], update: null, hint: 'brew install --cask freecad',
+    povray: { args: ['install', 'povray'], hint: 'brew install povray' } },
   // Windows: winget ships with Windows 10 1809+/11; choco only when the user
   // installed it. Neither has a probe path — they live wherever they were put.
   // `winget source update` first: a fresh Windows has an empty source index and
   // `winget install` answers "No package found matching input criteria" until it
   // has been refreshed once (measured on Windows 11 26200, winget 1.11.510).
-  { id: 'winget', platform: 'win32', probe: null, cmd: 'winget', args: ['install', '--id', 'FreeCAD.FreeCAD', '-e', '--source', 'winget', '--accept-package-agreements', '--accept-source-agreements', '--silent', '--disable-interactivity'], update: ['source', 'update'], hint: 'winget install --id FreeCAD.FreeCAD -e' },
-  { id: 'choco', platform: 'win32', probe: null, cmd: 'choco', args: ['install', 'freecad', '-y', '--no-progress'], update: null, hint: 'choco install freecad -y' },
+  // POV-Ray has no verified winget/choco package: Windows users install the
+  // official binary and set CAD_STUDIO_POVRAY (or put it on PATH).
+  { id: 'winget', platform: 'win32', probe: null, cmd: 'winget', args: ['install', '--id', 'FreeCAD.FreeCAD', '-e', '--source', 'winget', '--accept-package-agreements', '--accept-source-agreements', '--silent', '--disable-interactivity'], update: ['source', 'update'], hint: 'winget install --id FreeCAD.FreeCAD -e', povray: null },
+  { id: 'choco', platform: 'win32', probe: null, cmd: 'choco', args: ['install', 'freecad', '-y', '--no-progress'], update: null, hint: 'choco install freecad -y', povray: null },
 ]
 
 /** True when `cmd` resolves on PATH (Windows needs the extension spelled out). */
@@ -147,6 +153,192 @@ function setupStatus(bridge, { withVersion = true } = {}) {
   }
 }
 
+// ---- optional external renderer: POV-Ray -----------------------------------
+// FreeCAD is the only required external dependency. `renderer:"povray"` on
+// render/animate additionally needs the povray executable; nothing else is a
+// required addon. These helpers report where it is (or why it is missing) and
+// produce installation guidance that rides along with tool results.
+const POVRAY_NAMES = (platform = process.platform) => (platform === 'win32'
+  ? ['povray.exe', 'povray.com', 'povray.bat', 'povray.cmd', 'povray']
+  : ['povray'])
+
+/** CAD_STUDIO_POVRAY wins; then the usual install dirs; then PATH. */
+function probePovray(env = process.env, platform = process.platform) {
+  const configured = String(env.CAD_STUDIO_POVRAY || '').trim()
+  if (configured) {
+    return existsSync(configured)
+      ? { binary: configured, source: 'env' }
+      : { binary: '', source: 'env', reason: `CAD_STUDIO_POVRAY 指向的文件不存在：${configured}` }
+  }
+  const j = joinFor(platform)
+  const dirs = []
+  if (platform === 'win32') {
+    const roots = [env.ProgramW6432, env.ProgramFiles, env['ProgramFiles(x86)']].filter(Boolean)
+    for (const root of roots) for (const ver of ['v3.7', 'v3.8']) dirs.push(j(root, 'POV-Ray', ver, 'bin'))
+  } else if (platform === 'darwin') {
+    dirs.push('/opt/homebrew/bin', '/usr/local/bin', '/Applications/POV-Ray.app/Contents/MacOS')
+  } else {
+    dirs.push('/usr/bin', '/usr/local/bin', '/bin')
+  }
+  dirs.push(...pathDirs(platform, env))
+  for (const dir of dirs) {
+    for (const name of POVRAY_NAMES(platform)) {
+      const candidate = j(dir, name)
+      if (existsSync(candidate)) return { binary: candidate, source: 'PATH' }
+    }
+  }
+  // `povray.exe` may be an app-execution alias that existsSync cannot see.
+  if (platform === 'win32') {
+    try {
+      const r = spawnSync('where', ['povray'], { windowsHide: true, timeout: 4000, encoding: 'utf8', env })
+      const first = String(r.stdout || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean)[0]
+      if (first) return { binary: first, source: 'PATH' }
+    } catch {}
+  }
+  return { binary: '', source: '' }
+}
+
+/** Can we install POV-Ray through the detected packager, and where is it? */
+function povrayStatus(env = process.env, platform = process.platform) {
+  const probe = probePovray(env, platform)
+  const packager = findPackager()
+  const spec = packager && packager.povray ? packager.povray : null
+  const canInstall = Boolean(spec) && (packager.id !== 'apt' || (typeof process.getuid === 'function' && process.getuid() === 0))
+  let reason = ''
+  if (!probe.binary) {
+    if (probe.reason) reason = probe.reason
+    else if (spec) reason = canInstall ? '' : '当前进程不是 root，无法自动装包；用 root 执行上面的命令，或设置 CAD_STUDIO_POVRAY'
+    else if (packager) reason = `${packager.id} 没有已验证的 POV-Ray 包；从 https://www.povray.org/download/ 下载安装后把 povray 加入 PATH（Windows 为 povray.exe），或设置 CAD_STUDIO_POVRAY`
+    else reason = '没找到包管理器（apt/dnf/pacman/brew/winget/choco 都没有）；从 https://www.povray.org/download/ 下载安装后把 povray 加入 PATH，或设置 CAD_STUDIO_POVRAY'
+  }
+  return {
+    available: Boolean(probe.binary),
+    binary: probe.binary || '',
+    source: probe.source || '',
+    packageManager: spec ? packager.id : '',
+    command: spec ? spec.hint : '',
+    canInstall,
+    reason,
+    install: installSummary(),
+  }
+}
+
+function freecadGuideSteps(status, platform = process.platform) {
+  if (status.available) return [`已安装：${[status.binary, status.version].filter(Boolean).join(' · ')}`]
+  const steps = []
+  if (status.command) steps.push(`本机包管理器（${status.packageManager}）：${status.command}`)
+  if (platform === 'win32') {
+    steps.push('Windows：winget install --id FreeCAD.FreeCAD -e --source winget（或 choco install freecad -y）')
+  } else if (platform === 'darwin') {
+    steps.push('macOS：brew install --cask freecad')
+  } else {
+    steps.push('Linux：Debian/Ubuntu sudo apt-get install -y --no-install-recommends freecad；Fedora sudo dnf install -y freecad；Arch sudo pacman -S --noconfirm freecad')
+  }
+  steps.push('官网下载：https://www.freecad.org/downloads.php')
+  if (status.canInstall) steps.push('也可以调用 cad_studio_setup { action:"install", component:"freecad" } 在后台自动安装（完成后用 action:"check" 复查）')
+  steps.push('装好后若仍提示找不到内核：插件配置 freecadPath 指向 freecadcmd（Windows 是 freecadcmd.exe）')
+  steps.push('验证：freecadcmd --version 或 freecadcmd -c "import FreeCAD; print(FreeCAD.Version()[:3])"')
+  return steps
+}
+
+function povrayGuideSteps(status, platform = process.platform) {
+  if (status.available) return [`已安装：${status.binary}${status.source ? `（来自 ${status.source}）` : ''}`]
+  const steps = []
+  if (status.command) steps.push(`本机包管理器（${status.packageManager}）：${status.command}`)
+  if (platform === 'win32') {
+    steps.push('Windows：从 https://www.povray.org/download/ 下载 POV-Ray 3.7 安装包（没有已验证的 winget/choco 包）；安装后把 povray.exe 所在目录加入 PATH，或设置 CAD_STUDIO_POVRAY 指向 povray.exe')
+  } else if (platform === 'darwin') {
+    steps.push('macOS：brew install povray，或从 https://www.povray.org/download/ 下载安装包')
+  } else {
+    steps.push('Linux：Debian/Ubuntu sudo apt-get install -y povray；Fedora sudo dnf install -y povray；Arch sudo pacman -S --noconfirm povray；其他发行版从官网下载')
+  }
+  steps.push('也可以设置环境变量 CAD_STUDIO_POVRAY 指向 povray 可执行文件（Windows: povray.exe）的绝对路径')
+  if (status.canInstall) steps.push('也可以调用 cad_studio_setup { action:"install", component:"povray" } 在后台自动安装')
+  if (status.reason) steps.push(`当前问题：${status.reason}`)
+  steps.push('验证：povray --version')
+  steps.push('这是可选组件：只有 renderer:"povray" 才用到；不装也能继续用默认的 raster 渲染')
+  return steps
+}
+
+function guideAction(bridge, component, { env = process.env, platform = process.platform } = {}) {
+  if (component === 'povray') {
+    const st = povrayStatus(env, platform)
+    return {
+      id: 'povray',
+      name: 'POV-Ray（可选渲染器）',
+      installed: st.available,
+      binary: st.binary,
+      source: st.source,
+      required: false,
+      env: 'CAD_STUDIO_POVRAY',
+      url: 'https://www.povray.org/download/',
+      packageManager: st.packageManager,
+      command: st.command,
+      canAutoInstall: st.canInstall,
+      autoInstall: { tool: 'cad_studio_setup', args: { action: 'install', component: 'povray' } },
+      steps: povrayGuideSteps(st, platform),
+    }
+  }
+  const st = setupStatus(bridge, { withVersion: false })
+  return {
+    id: 'freecad',
+    name: 'FreeCAD（必需内核）',
+    installed: st.available,
+    binary: st.binary,
+    required: true,
+    env: 'freecadPath',
+    url: 'https://www.freecad.org/downloads.php',
+    packageManager: st.packageManager,
+    command: st.command,
+    canAutoInstall: st.canInstall,
+    autoInstall: { tool: 'cad_studio_setup', args: { action: 'install', component: 'freecad' } },
+    steps: freecadGuideSteps(st, platform),
+  }
+}
+
+/**
+ * Installation guidance to ride along with a tool result: shown on first use
+ * of a session and whenever a tool needs a missing component (FreeCAD or the
+ * optional POV-Ray renderer). Pass `components` to force those components in;
+ * omit it for "whatever is currently missing".
+ */
+function installGuideFor(bridge, { components = null, env = process.env, platform = process.platform } = {}) {
+  const list = components || ['freecad', 'povray']
+  const actions = {}
+  const missing = []
+  for (const component of list) {
+    if (component !== 'freecad' && component !== 'povray') continue
+    const entry = guideAction(bridge, component, { env, platform })
+    if (!components && entry.installed) continue
+    actions[component] = entry
+    if (!entry.installed || components) missing.push(component)
+  }
+  if (!missing.length) return null
+  const names = missing.map((id) => actions[id].name)
+  return {
+    missing,
+    userPrompt: `这台机器还没有安装 ${names.join(' 和 ')}。需要我帮你安装吗？`,
+    note: '把 userPrompt 转告用户并询问是否需要帮忙安装（不要把它当失败或结束会话）；用户同意后按 actions 里的 steps 操作，或用 autoInstall 调用 cad_studio_setup。这只是安装提醒，不影响其他操作。',
+    actions,
+  }
+}
+
+// Sessions that already received the first-use install reminder. Sessions are
+// process-lifetime ids; a restart simply shows the reminder once more.
+const guideSeenSessions = new Set()
+
+/** Render install guidance as plain text for the custom text renderers. */
+const renderInstallGuide = (guide) => {
+  if (!guide || typeof guide !== 'object' || !guide.userPrompt) return ''
+  const lines = ['', `安装提醒：${guide.userPrompt}`]
+  if (guide.note) lines.push(guide.note)
+  for (const [id, action] of Object.entries(guide.actions || {})) {
+    lines.push(`${action.name || id}：`)
+    for (const step of action.steps || []) lines.push(`- ${step}`)
+  }
+  return lines.join('\n')
+}
+
 /** Install FreeCAD through the detected packager; returns a plain outcome. */
 /**
  * "Install and it works" is the product promise; this is the function that
@@ -170,6 +362,15 @@ function diagnose(bridge, cfg = {}) {
       : (kernel.reason || '请手动安装 FreeCAD，再把 freecadPath 指到 freecadcmd')),
     action: kernel.available ? '' : (kernel.canInstall ? 'install' : ''),
     packageManager: kernel.packageManager || '',
+  })
+  const pov = povrayStatus()
+  checks.push({
+    id: 'povray',
+    label: '可选渲染器（POV-Ray）',
+    required: false,
+    ok: pov.available,
+    detail: pov.available ? pov.binary : (pov.reason || '未安装；只有 renderer:"povray" 需要它，默认 raster 渲染不受影响'),
+    fix: pov.available ? '' : '需要时询问用户是否安装：cad_studio_setup { action:"install", component:"povray" }，或从 https://www.povray.org/download/ 安装后设置 CAD_STUDIO_POVRAY',
   })
   checks.push({
     id: 'platform',
@@ -276,6 +477,8 @@ const renderDoctor = (v) => {
   if (v.schemaVersion !== undefined) {
     lines.push(`state: schemaVersion ${v.schemaVersion}${v.stateLegacy ? ' (legacy, will migrate on next write)' : ''}`)
   }
+  const guideText = renderInstallGuide(v.installGuide)
+  if (guideText) lines.push(guideText)
   return lines.join('\n')
 }
 
@@ -288,6 +491,7 @@ let installJob = null
 function installSummary() {
   if (!installJob) return null
   return {
+    component: installJob.component,
     running: installJob.running,
     startedAt: new Date(installJob.startedAt).toISOString(),
     elapsedSec: Math.round((Date.now() - installJob.startedAt) / 1000),
@@ -297,29 +501,37 @@ function installSummary() {
   }
 }
 
-function startInstallFreeCad(bridge, { timeoutMs = 1800000 } = {}) {
-  const before = setupStatus(bridge)
+function startInstall(bridge, { component = 'freecad', timeoutMs = 1800000 } = {}) {
+  const isPov = component === 'povray'
+  const status = () => (isPov ? povrayStatus() : setupStatus(bridge))
+  const binaryName = isPov ? 'povray' : 'freecadcmd'
+  const before = status()
   if (before.available) return { ok: true, started: false, alreadyInstalled: true, ...before, install: installSummary() }
   if (installJob?.running) {
-    return { ok: true, started: false, running: true, ...before, install: installSummary(), reason: '已经在安装了，用 action=status 看进度' }
+    const note = installJob.component && installJob.component !== component ? `（正在安装 ${installJob.component}，完成后可再装 ${component}）` : ''
+    return { ok: true, started: false, running: true, ...before, install: installSummary(), reason: `已经在安装了，用 action=status 看进度${note}` }
   }
   const packager = findPackager()
   if (!packager) return { ok: false, started: false, ...before, install: installSummary() }
-  if (packager.id === 'apt' && typeof process.getuid === 'function' && process.getuid() !== 0) {
-    return { ok: false, started: false, ...before, install: installSummary(), reason: 'apt 需要 root；用 root 执行上面的命令，或设置 freecadPath' }
+  const spec = isPov ? packager.povray : packager
+  if (!spec) {
+    return { ok: false, started: false, ...before, install: installSummary(), reason: `${packager.id} 没有已验证的 POV-Ray 包；从 https://www.povray.org/download/ 下载安装后把 povray 加入 PATH（Windows 为 povray.exe），或设置 CAD_STUDIO_POVRAY` }
   }
-  const job = { running: true, startedAt: Date.now(), log: '', ok: null, error: null, child: null, timer: null }
+  if (packager.id === 'apt' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+    return { ok: false, started: false, ...before, install: installSummary(), reason: `apt 需要 root；用 root 执行上面的命令，或${isPov ? '设置 CAD_STUDIO_POVRAY' : '设置 freecadPath'}` }
+  }
+  const job = { component, running: true, startedAt: Date.now(), log: '', ok: null, error: null, child: null, timer: null }
   installJob = job
-  const steps = packager.update ? [packager.update, packager.args] : [packager.args]
+  const steps = packager.update ? [packager.update, spec.args] : [spec.args]
   const finish = (err) => {
     if (!job.running) return
     job.running = false
     if (job.timer) clearTimeout(job.timer)
     try { job.child?.kill() } catch {}
-    const after = setupStatus(bridge)
+    const after = status()
     job.ok = !err && after.available
-    job.error = err ? String(err?.message ?? err) : (after.available ? '' : '安装进程结束，但仍找不到 freecadcmd（见下面的日志）')
-    job.log += `\n[完成] ${job.ok ? 'ok' : 'failed'}：${job.error || 'freecadcmd 可用'}\n`
+    job.error = err ? String(err?.message ?? err) : (after.available ? '' : `安装进程结束，但仍找不到 ${binaryName}（见下面的日志）`)
+    job.log += `\n[完成] ${job.ok ? 'ok' : 'failed'}：${job.error || `${binaryName} 可用`}\n`
   }
   const step = (index) => {
     if (index >= steps.length) return finish(null)
@@ -336,7 +548,7 @@ function startInstallFreeCad(bridge, { timeoutMs = 1800000 } = {}) {
   job.timer = setTimeout(() => finish(new Error(`超过 ${Math.round(timeoutMs / 60000)} 分钟未完成，已结束`)), timeoutMs)
   job.timer?.unref?.()
   step(0)
-  return { ok: true, started: true, ...setupStatus(bridge), install: installSummary() }
+  return { ok: true, started: true, ...status(), install: installSummary() }
 }
 
 /**
@@ -432,7 +644,7 @@ const SUPPORTED_HINT = `支持的格式：${SUPPORTED_FILE_EXTS.map((e) => `.${e
 // validation error.
 const TOOL_FAIL_CODES = new Set([
   'bad-input', 'missing', 'conflict', 'file_missing', 'kernel_failed', 'unsupported',
-  'unavailable', 'no_browser', 'scene_model', 'assembly_not_found', 'assembly_incomplete', 'internal',
+  'unavailable', 'render_failed', 'no_browser', 'scene_model', 'assembly_not_found', 'assembly_incomplete', 'internal',
 ])
 class ToolFailure extends Error {
   constructor(code, message, hint, extra) {
@@ -769,7 +981,7 @@ function normalizeMate(record, spec) {
 
 function normalizeJoint(record, spec) {
   const inst = record.base.find((b) => b.name === spec.instance)
-  if (!inst) throw new Error(`装配里没有这个实例：${spec.instance}`)
+  if (!inst) throw new ToolFailure('bad-input', `装配里没有这个实例：${spec.instance}`, undefined, { available: record.base.map((b) => b.name) })
   // Five declared joint kinds, all driven along their single declared axis.
   // This is deliberately not a constraint solver: a joint states which DOF the
   // AI/user may drive, and the panel exposes exactly that one number.
@@ -791,7 +1003,39 @@ function normalizeJoint(record, spec) {
   // fixed second parameter so the geometry stays deterministic.
 
   const id = typeof spec.id === 'string' && spec.id.trim() ? spec.id.trim() : `${type}-${record.joints.length + 1}`
-  return { id, instance: spec.instance, type, axis, origin, min, max, value }
+  // A joint may hang off another joint: `parent` names the carried joint, and
+  // this joint's axis/origin stay in the undeformed (rest) assembly frame.
+  // Parent joints must already exist, and a hierarchy uses one joint per
+  // instance — two flat joints on one instance remain supported, but mixing
+  // that with a parent chain would make the carried pose ambiguous.
+  let parent = null
+  const list = record.joints ?? []
+  if (spec.parent !== undefined && spec.parent !== null && String(spec.parent).trim()) {
+    parent = String(spec.parent).trim()
+    if (parent === id) throw new ToolFailure('bad-input', `关节 ${id} 的父关节不能是它自己`)
+    const other = list.find((j) => j.id === parent)
+    if (!other) throw new ToolFailure('bad-input', `父关节不存在：${parent}（先声明父关节，再声明子关节；可用 ${list.map((j) => j.id).join(', ') || '（无）'}）`, undefined, { available: list.map((j) => j.id) })
+    let cursor = other
+    let hops = 0
+    while (cursor && hops < 512) {
+      if (cursor.id === id) throw new ToolFailure('bad-input', `关节父子关系成环：${id} 不能通过 ${parent} 挂回自己`)
+      if (!cursor.parent) break
+      cursor = list.find((j) => j.id === cursor.parent)
+      hops += 1
+    }
+  }
+  if (parent || list.some((j) => j.parent)) {
+    const others = list.filter((j) => j.id !== id)
+    const clash = others.find((j) => j.instance === spec.instance)
+    if (clash) throw new ToolFailure('bad-input', `父子层级模式下每个实例只能有一个关节：实例 ${spec.instance} 已有 ${clash.id}`, '脱离层级模式（不传 parent）时同一实例仍可挂多个关节')
+    // Entering hierarchy mode with a flat record that already carried several
+    // joints on some *other* instance would make which one wins ambiguous.
+    const counts = new Map()
+    for (const j of others) counts.set(j.instance, (counts.get(j.instance) ?? 0) + 1)
+    const dup = [...counts].find(([, n]) => n > 1)
+    if (dup) throw new ToolFailure('bad-input', `父子层级模式下每个实例只能有一个关节：实例 ${dup[0]} 已有多个关节`, '先把那些实例的关节删到只剩一个，再启用 parent 层级')
+  }
+  return { id, instance: spec.instance, type, axis, origin, min, max, value, ...(parent ? { parent } : {}) }
 }
 
 /**
@@ -994,19 +1238,53 @@ function assembleScene(record) {
       max: max.map((v) => round3(v)),
     }
   }
+  const joints = record.joints ?? []
+  const hierarchy = joints.some((j) => j.parent)
+  // localOf is one joint's rigid transform in the rest frame: x -> R x + t.
+  // A parent joint carries its whole subtree, so the total transform of a
+  // child is T_parent ∘ T_local (rotate/slide in the undeformed frame, then
+  // move with the parent). Root joints are unchanged from the flat path.
+  const identity = [1, 0, 0, 0, 1, 0, 0, 0, 1]
+  const localOf = (joint) => {
+    const axis = normVec(joint.axis)
+    if (joint.type === 'linear' || joint.type === 'planar') {
+      return { R: identity.slice(), t: scaleVec(axis, joint.value) }
+    }
+    const R = axisAngle(axis, joint.value)
+    return { R, t: subVec(joint.origin, mulVec(R, joint.origin)) }
+  }
+  const totalOf = (joint, stack = new Set()) => {
+    const local = localOf(joint)
+    const parent = joint.parent ? joints.find((j) => j.id === joint.parent) : null
+    if (!parent || stack.has(joint.id)) return local
+    stack.add(joint.id)
+    const pt = totalOf(parent, stack)
+    stack.delete(joint.id)
+    return { R: mulMat(pt.R, local.R), t: addVec(mulVec(pt.R, local.t), pt.t) }
+  }
+  const instanceTotal = new Map()
+  if (hierarchy) for (const joint of joints) instanceTotal.set(joint.instance, totalOf(joint))
   const instances = record.base.map((base) => {
     const start = placed.get(base.name) ?? base
     let rot = start.rot.slice()
     let translate = start.translate.slice()
-    for (const joint of record.joints) {
-      if (joint.instance !== base.name) continue
-      const axis = normVec(joint.axis)
-      if (joint.type === 'linear' || joint.type === 'planar') {
-        translate = addVec(translate, scaleVec(axis, joint.value))
-      } else {
-        const R = axisAngle(axis, joint.value)
-        translate = addVec(joint.origin, mulVec(R, subVec(translate, joint.origin)))
-        rot = mulMat(R, rot)
+    if (hierarchy) {
+      const T = instanceTotal.get(base.name)
+      if (T) {
+        rot = mulMat(T.R, rot)
+        translate = addVec(mulVec(T.R, translate), T.t)
+      }
+    } else {
+      for (const joint of joints) {
+        if (joint.instance !== base.name) continue
+        const axis = normVec(joint.axis)
+        if (joint.type === 'linear' || joint.type === 'planar') {
+          translate = addVec(translate, scaleVec(axis, joint.value))
+        } else {
+          const R = axisAngle(axis, joint.value)
+          translate = addVec(joint.origin, mulVec(R, subVec(translate, joint.origin)))
+          rot = mulMat(R, rot)
+        }
       }
     }
     if (explode) translate = addVec(translate, scaleVec(subVec(base.center, record.center), explode))
@@ -1020,13 +1298,14 @@ function assembleScene(record) {
       id: record.id,
       title: record.title,
       explode: round6(explode),
-      joints: record.joints.map((j) => ({
+      joints: joints.map((j) => ({
         id: j.id,
         instance: j.instance,
         type: j.type,
         value: round6(j.value),
         min: round6(j.min),
         max: round6(j.max),
+        ...(j.parent ? { parent: j.parent } : {}),
       })),
     },
   }
@@ -1570,7 +1849,7 @@ class FreeCadBridge {
         sceneId: a.sceneId,
         base: a.base,
         center: a.center,
-        joints: a.joints.map((j) => ({ id: j.id, instance: j.instance, type: j.type, value: j.value, min: j.min, max: j.max, axis: j.axis, origin: j.origin })),
+        joints: a.joints.map((j) => ({ id: j.id, instance: j.instance, type: j.type, value: j.value, min: j.min, max: j.max, axis: j.axis, origin: j.origin, ...(j.parent ? { parent: j.parent } : {}) })),
         mates: a.mates ?? [],
         spec: a.spec ?? null,
         explode: a.explode,
@@ -2122,6 +2401,11 @@ class FreeCadBridge {
     const jointsBefore = (record.joints ?? []).length
     const matesBefore = (record.mates ?? []).length
     record.joints = (record.joints ?? []).filter((j) => names.has(j.instance))
+    // A parent joint that disappeared with its instance must not leave a
+    // dangling `parent`: the surviving child becomes a root joint. This is a
+    // single rebuild side effect, not an error the user has to repair by hand.
+    const jointIds = new Set(record.joints.map((j) => j.id))
+    for (const j of record.joints) if (j.parent && !jointIds.has(j.parent)) delete j.parent
     record.mates = (record.mates ?? []).filter((m) => names.has(m.a) && names.has(m.b))
     // An instance that disappeared takes its joints/mates with it. Count them:
     // a rebuild that silently dropped a constraint must not look like a clean one.
@@ -2137,9 +2421,13 @@ class FreeCadBridge {
 
   setJoint(record, spec) {
     const value = normalizeJoint(record, spec)
-    const existing = record.joints.find((j) => j.id === spec.id)
-    if (existing) Object.assign(existing, value)
-    else record.joints.push(value)
+    const existing = record.joints.find((j) => j.id === value.id)
+    if (existing) {
+      // Merge, but drop fields the new spec no longer carries (e.g. clearing
+      // `parent` by omitting it from an update must not keep the old chain).
+      for (const key of Object.keys(existing)) if (!(key in value)) delete existing[key]
+      Object.assign(existing, value)
+    } else record.joints.push(value)
     return value
   }
 
@@ -2664,7 +2952,8 @@ exec(compile(open(__cad_target, encoding="utf-8").read(), __cad_target, "exec"),
     if (!bin) {
       return { ok: false, code: 'unavailable', error: process.platform === 'win32'
         ? '没有找到 freecadcmd.exe；在插件配置里设置 freecadPath（通常在 C:\\Program Files\\FreeCAD 0.20\\bin\\freecadcmd.exe）'
-        : 'freecadcmd not found; set freecadPath in the plugin config' }
+        : 'freecadcmd not found; set freecadPath in the plugin config',
+      installGuide: installGuideFor(this, { components: ['freecad'] }) }
     }
     const cfg = this.getConfig()
     const callTimeout = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
@@ -2937,6 +3226,40 @@ const GIF_PALETTE = [
   [149, 165, 166], [230, 126, 34], [39, 174, 96], [41, 128, 185],
   [192, 57, 43], [127, 140, 141], [44, 62, 80], [211, 84, 0],
 ]
+// Ray-traced frames carry smooth gradients the 16-colour preview palette
+// would band; a full 256-entry table (6×6×6 colour cube + 40-step grey ramp)
+// keeps shading and shadows readable in the looping GIF.
+const POV_GIF_PALETTE = (() => {
+  const p = []
+  for (let r = 0; r < 6; r += 1) for (let g = 0; g < 6; g += 1) for (let b = 0; b < 6; b += 1) p.push([r * 51, g * 51, b * 51])
+  for (let i = 0; i < 40; i += 1) { const v = Math.round((i * 255) / 39); p.push([v, v, v]) }
+  return p
+})()
+const GIF_LUT = new WeakMap()
+/** 15-bit RGB → nearest palette index lookup (5 bits per channel). */
+function gifLookup(palette) {
+  let lut = GIF_LUT.get(palette)
+  if (lut) return lut
+  lut = new Uint8Array(32768)
+  for (let i = 0; i < 32768; i += 1) {
+    const r = ((i >> 10) & 31) * 8 + 4
+    const g = ((i >> 5) & 31) * 8 + 4
+    const b = (i & 31) * 8 + 4
+    let best = 0
+    let bestD = Infinity
+    for (let p = 0; p < palette.length; p += 1) {
+      const dr = r - palette[p][0]
+      const dg = g - palette[p][1]
+      const db = b - palette[p][2]
+      // Rec. 601-ish weights; 51-step cube entries do not need exact ΔE.
+      const d = dr * dr * 2 + dg * dg * 3 + db * db
+      if (d < bestD) { bestD = d; best = p }
+    }
+    lut[i] = best
+  }
+  GIF_LUT.set(palette, lut)
+  return lut
+}
 const CRC32_TABLE = (() => {
   const t = new Uint32Array(256)
   for (let n = 0; n < 256; n += 1) {
@@ -3034,7 +3357,7 @@ function gifLzw(indices) {
   return Buffer.concat(blocks)
 }
 /** Animated GIF from an array of index buffers (same w/h), looping forever. */
-function encodeGif(frames, w, h, delayCs = 8) {
+function encodeGif(frames, w, h, delayCs = 8, palette = GIF_PALETTE) {
   const parts = [Buffer.from('GIF89a', 'ascii')]
   const head = Buffer.alloc(7)
   head.writeUInt16LE(w, 0)
@@ -3042,10 +3365,10 @@ function encodeGif(frames, w, h, delayCs = 8) {
   head[4] = 0xf7
   parts.push(head)
   const gct = Buffer.alloc(256 * 3)
-  for (let i = 0; i < GIF_PALETTE.length; i += 1) {
-    gct[i * 3] = GIF_PALETTE[i][0]
-    gct[i * 3 + 1] = GIF_PALETTE[i][1]
-    gct[i * 3 + 2] = GIF_PALETTE[i][2]
+  for (let i = 0; i < palette.length && i < 256; i += 1) {
+    gct[i * 3] = palette[i][0]
+    gct[i * 3 + 1] = palette[i][1]
+    gct[i * 3 + 2] = palette[i][2]
   }
   parts.push(gct)
   parts.push(Buffer.concat([Buffer.from([0x21, 0xff, 0x0b]), Buffer.from('NETSCAPE2.0', 'ascii'), Buffer.from([0x03, 0x01, 0x00, 0x00, 0x00])]))
@@ -3070,9 +3393,16 @@ function encodeGif(frames, w, h, delayCs = 8) {
   parts.push(Buffer.from([0x3b]))
   return Buffer.concat(parts)
 }
-/** Map an RGB buffer to the nearest GIF palette index (16 colours + background). */
-function gifIndex(rgb, w, h) {
+/** Map an RGB buffer to the nearest GIF palette index (default: 16-colour preview palette). */
+function gifIndex(rgb, w, h, palette = GIF_PALETTE) {
   const out = Buffer.alloc(w * h)
+  if (palette !== GIF_PALETTE) {
+    const lut = gifLookup(palette)
+    for (let i = 0; i < w * h; i += 1) {
+      out[i] = lut[(rgb[i * 3] >> 3) << 10 | (rgb[i * 3 + 1] >> 3) << 5 | (rgb[i * 3 + 2] >> 3)]
+    }
+    return out
+  }
   for (let i = 0; i < w * h; i += 1) {
     const r = rgb[i * 3]
     const g = rgb[i * 3 + 1]
@@ -3095,15 +3425,13 @@ function gifIndex(rgb, w, h) {
 }
 
 /**
- * Rasterise `parts` placed by `instances` (the published-scene shape) into an
- * RGB buffer. Returns null when there is nothing to draw. `camera` is the
- * resolved camera so an animation can hold the same view across frames.
+ * World-space meshes + bounds shared by the rasteriser and the POV-Ray scene
+ * builder: each instance places its part with rot/translate and resolves the
+ * same colour in both paths (part colour, or a palette slot when unset).
  */
-function renderGeometry(parts, instances, opts = {}) {
-  const W = Math.max(16, Math.min(4000, Math.round(Number(opts.width) || 720)))
-  const H = Math.max(16, Math.min(4000, Math.round(Number(opts.height) || 540)))
+function collectRenderScene(parts, instances, colorsEnabled) {
   const byId = new Map((parts || []).map((p) => [p.id, p]))
-  const useColors = opts.colors !== false
+  const useColors = colorsEnabled !== false
   const meshes = []
   for (const inst of instances || []) {
     const part = byId.get(inst.part)
@@ -3146,7 +3474,15 @@ function renderGeometry(parts, instances, opts = {}) {
   }
   const center = [(mnx + mxx) / 2, (mny + mxy) / 2, (mnz + mxz) / 2]
   const radius = Math.max(1e-6, Math.hypot(mxx - mnx, mxy - mny, mxz - mnz) / 2)
-  const cam = opts.camera && typeof opts.camera === 'object' ? opts.camera : {}
+  return { meshes, bounds: { min: [mnx, mny, mnz], max: [mxx, mxy, mxz] }, center, radius }
+}
+
+/**
+ * Resolve the camera for a bounding sphere: the same numbers both renderers
+ * use, so a camera returned by one can be fed back to the other.
+ */
+function cameraForBounds(center, radius, camera) {
+  const cam = camera && typeof camera === 'object' ? camera : {}
   const fov = Number.isFinite(Number(cam.fov)) ? Math.max(5, Math.min(120, Number(cam.fov))) : 30
   const azimuth = Number.isFinite(Number(cam.azimuth)) ? Number(cam.azimuth) : 45
   const elevation = Number.isFinite(Number(cam.elevation)) ? Math.max(-89, Math.min(89, Number(cam.elevation))) : 30
@@ -3157,12 +3493,29 @@ function renderGeometry(parts, instances, opts = {}) {
   const az = (azimuth * Math.PI) / 180
   const el = (elevation * Math.PI) / 180
   const dir = [Math.cos(el) * Math.cos(az), Math.cos(el) * Math.sin(az), Math.sin(el)]
-  const pos = [target[0] + dir[0] * distance, target[1] + dir[1] * distance, target[2] + dir[2] * distance]
+  const position = [target[0] + dir[0] * distance, target[1] + dir[1] * distance, target[2] + dir[2] * distance]
   const forward = [-dir[0], -dir[1], -dir[2]]
   let right = crossVec(forward, [0, 0, 1])
   if (Math.hypot(right[0], right[1], right[2]) < 1e-9) right = [1, 0, 0]
   right = normVec(right)
   const up = normVec(crossVec(right, forward))
+  return { fov, azimuth, elevation, target, distance, position, forward, right, up }
+}
+
+/**
+ * Rasterise `parts` placed by `instances` (the published-scene shape) into an
+ * RGB buffer. Returns null when there is nothing to draw. `camera` is the
+ * resolved camera so an animation can hold the same view across frames.
+ */
+function renderGeometry(parts, instances, opts = {}) {
+  const W = Math.max(16, Math.min(4000, Math.round(Number(opts.width) || 720)))
+  const H = Math.max(16, Math.min(4000, Math.round(Number(opts.height) || 540)))
+  const geo = collectRenderScene(parts, instances, opts.colors)
+  if (!geo) return null
+  const { meshes } = geo
+  const cam = cameraForBounds(geo.center, geo.radius, opts.camera)
+  const { fov, azimuth, elevation, target, distance, forward, right, up } = cam
+  const pos = cam.position
   const focal = (H / 2) / Math.tan(((fov * Math.PI) / 180) / 2)
   const light = normVec([
     right[0] * 0.35 + up[0] * 0.55 - forward[0] * 0.75,
@@ -3294,6 +3647,216 @@ function renderGeometry(parts, instances, opts = {}) {
     height: H,
     triangles,
     camera: { azimuth, elevation, distance, target, fov, position: pos },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Optional POV-Ray path (renderer:"povray")
+//
+// The rasteriser above stays the zero-dependency default. With
+// renderer:"povray" the same world-space meshes become a POV scene — area
+// lights, soft shadows, a reflective floor, linear workflow — and the POV-Ray
+// binary is spawned as an external process, then the same PNG/GIF encoders
+// write the image. It is one optional parameter on the existing render and
+// animate tools; no FreeCAD addon is installed or loaded for this.
+// ---------------------------------------------------------------------------
+const POV_PRESETS = {
+  studio: {
+    sky: [[0.09, 0.10, 0.13], [0.045, 0.05, 0.065], [0.02, 0.022, 0.03]],
+    material: { ambient: 0.03, diffuse: 0.62, specular: 0.55, roughness: 0.015, metallic: 0.4, reflection: 0.05 },
+    floor: { color: [0.085, 0.092, 0.11], ambient: 0.01, diffuse: 0.38, specular: 0.1, roughness: 0.02, reflection: 0.16 },
+    lights: [
+      { r: -0.8, u: 0.9, f: -0.9, color: [1.0, 0.92, 0.82], intensity: 1.15, size: 0.35, grid: 4 },
+      { r: 1.0, u: 0.15, f: -0.6, color: [0.70, 0.80, 1.0], intensity: 0.45, size: 0, grid: 0, shadowless: true },
+      { r: 0.6, u: 0.7, f: 0.9, color: [0.85, 0.92, 1.0], intensity: 0.95, size: 0.25, grid: 3 },
+    ],
+  },
+  dramatic: {
+    sky: [[0.035, 0.038, 0.05], [0.012, 0.014, 0.02], [0.002, 0.003, 0.005]],
+    material: { ambient: 0.015, diffuse: 0.58, specular: 0.65, roughness: 0.01, metallic: 0.5, reflection: 0.06 },
+    floor: { color: [0.03, 0.032, 0.04], ambient: 0.005, diffuse: 0.3, specular: 0.1, roughness: 0.02, reflection: 0.26 },
+    lights: [
+      { r: -1.0, u: 0.75, f: -0.45, color: [1.0, 0.84, 0.64], intensity: 1.5, size: 0.2, grid: 4 },
+      { r: 1.1, u: 0.1, f: -0.6, color: [0.5, 0.62, 0.95], intensity: 0.18, size: 0, grid: 0, shadowless: true },
+      { r: 0.7, u: 0.65, f: 1.0, color: [0.72, 0.84, 1.0], intensity: 1.35, size: 0.18, grid: 4 },
+    ],
+  },
+  soft: {
+    sky: [[0.94, 0.95, 0.97], [0.86, 0.88, 0.92], [0.78, 0.81, 0.86]],
+    material: { ambient: 0.1, diffuse: 0.58, specular: 0.35, roughness: 0.03, metallic: 0.15, reflection: 0.03 },
+    floor: { color: [0.78, 0.80, 0.84], ambient: 0.04, diffuse: 0.45, specular: 0.05, roughness: 0.05, reflection: 0.08 },
+    lights: [
+      { r: -0.55, u: 1.0, f: -0.75, color: [1.0, 0.97, 0.93], intensity: 1.15, size: 0.9, grid: 4 },
+      { r: 0.95, u: 0.35, f: -0.9, color: [0.90, 0.95, 1.0], intensity: 0.7, size: 0.9, grid: 3, shadowless: true },
+      { r: 0.3, u: 0.8, f: 0.9, color: [0.95, 0.97, 1.0], intensity: 0.4, size: 0.5, grid: 3 },
+    ],
+  },
+}
+const POV_QUALITY = {
+  draft: { aa: '0.8', grid: (n) => Math.max(1, Math.round(n * 0.5)) },
+  standard: { aa: '0.45', grid: (n) => n },
+  high: { aa: '0.25', grid: (n) => Math.min(8, n + 2) },
+}
+const POV_TIMEOUT_MS = 180000
+const povBinary = () => process.env.CAD_STUDIO_POVRAY || (process.platform === 'win32' ? 'povray.exe' : 'povray')
+
+/** Build a POV-Ray 3.7 scene from the same world-space meshes the rasteriser uses. */
+function buildPovScene(parts, instances, opts = {}) {
+  const W = Math.max(16, Math.min(4000, Math.round(Number(opts.width) || 720)))
+  const H = Math.max(16, Math.min(4000, Math.round(Number(opts.height) || 540)))
+  const geo = collectRenderScene(parts, instances, opts.colors)
+  if (!geo) return null
+  const cam = cameraForBounds(geo.center, geo.radius, opts.camera)
+  const preset = POV_PRESETS[opts.lighting] || POV_PRESETS.studio
+  const quality = POV_QUALITY[opts.quality] || POV_QUALITY.standard
+  const R = geo.radius
+  const c = geo.center
+  const aspect = W / H
+  const th = 2 * Math.tan((cam.fov * Math.PI) / 360)
+  const vec = (v) => `<${v.map((x) => Number(x).toFixed(5)).join(',')}>`
+  const rgb = (v) => `<${v.map((x) => Number(x).toFixed(4)).join(',')}>`
+  const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+  const mul = (a, s) => [a[0] * s, a[1] * s, a[2] * s]
+  const atRig = (l) => add(c, add(mul(cam.right, l.r * R), add(mul(cam.up, l.u * R), mul(cam.forward, l.f * R))))
+  const out = []
+  out.push('#version 3.7;', 'global_settings { assumed_gamma 1.0 max_trace_level 8 }')
+  out.push(`camera {\n  location ${vec(cam.position)}\n  direction ${vec(cam.forward)}\n  right ${vec(mul(cam.right, th * aspect))}\n  up ${vec(mul(cam.up, th))}\n}`)
+  out.push(`background { color srgb ${rgb(preset.sky[1])} }`)
+  out.push(`sky_sphere { pigment { gradient <0,0,1> color_map { [0.0 srgb ${rgb(preset.sky[0])}] [0.5 srgb ${rgb(preset.sky[1])}] [1.0 srgb ${rgb(preset.sky[2])}] } } }`)
+  const mt = preset.material
+  let triangles = 0
+  for (let mi = 0; mi < geo.meshes.length; mi += 1) {
+    const m = geo.meshes[mi]
+    const tris = m.tris
+    const faces = []
+    for (let i = 0; i + 2 < tris.length; i += 3) faces.push(`<${tris[i]},${tris[i + 1]},${tris[i + 2]}>`)
+    if (!faces.length) continue
+    const verts = []
+    const w = m.world
+    for (let i = 0; i + 2 < w.length; i += 3) verts.push(vec([w[i], w[i + 1], w[i + 2]]))
+    triangles += faces.length
+    out.push(`#declare M${mi} = mesh2 {\n  vertex_vectors { ${verts.length}, ${verts.join(',')} }\n  face_indices { ${faces.length}, ${faces.join(',')} }\n}`)
+    out.push(`object { M${mi} texture { pigment { srgb ${rgb(m.color)} } finish { ambient ${mt.ambient} diffuse ${mt.diffuse} specular ${mt.specular} roughness ${mt.roughness} metallic ${mt.metallic} reflection { ${mt.reflection} } } } }`)
+  }
+  if (!triangles) return null
+  if (opts.floor !== false) {
+    const f = preset.floor
+    const floorZ = geo.bounds.min[2] - Math.max(0.001, R * 0.01)
+    out.push(`plane { <0,0,1>, ${floorZ.toFixed(5)} texture { pigment { srgb ${rgb(f.color)} } finish { ambient ${f.ambient} diffuse ${f.diffuse} specular ${f.specular} roughness ${f.roughness} reflection { ${f.reflection} } } } }`)
+  }
+  for (const l of preset.lights) {
+    const pos = atRig(l)
+    const grid = l.size > 0 && l.grid > 0 ? quality.grid(l.grid) : 0
+    const color = l.color.map((v) => (v * l.intensity).toFixed(4))
+    let line = `light_source { ${vec(pos)} color rgb <${color.join(',')}>`
+    if (grid > 0) {
+      const toTarget = normVec([c[0] - pos[0], c[1] - pos[1], c[2] - pos[2]])
+      let ax = crossVec(toTarget, [0, 0, 1])
+      if (Math.hypot(ax[0], ax[1], ax[2]) < 1e-6) ax = [1, 0, 0]
+      ax = normVec(ax)
+      const ay = normVec(crossVec(toTarget, ax))
+      const ss = l.size * R
+      line += ` area_light ${vec(mul(ax, ss))}, ${vec(mul(ay, ss))}, ${grid}, ${grid} jitter`
+    }
+    if (l.shadowless) line += ' shadowless'
+    line += ' }'
+    out.push(line)
+  }
+  return {
+    pov: out.join('\n') + '\n',
+    triangles,
+    camera: { azimuth: cam.azimuth, elevation: cam.elevation, distance: cam.distance, target: cam.target, fov: cam.fov, position: cam.position },
+  }
+}
+
+/** Decode the uncompressed 24/32-bit true-colour TGA POV-Ray writes with +FT. */
+function decodeTga(buf) {
+  if (!buf || buf.length < 18) return null
+  const idLen = buf[0]
+  const mapType = buf[1]
+  const imageType = buf[2]
+  if (mapType !== 0 || imageType !== 2) return null
+  const width = buf.readUInt16LE(12)
+  const height = buf.readUInt16LE(14)
+  const bpp = buf[16]
+  const desc = buf[17]
+  if (!width || !height || (bpp !== 24 && bpp !== 32)) return null
+  const bytes = bpp / 8
+  const start = 18 + idLen
+  if (buf.length < start + width * height * bytes) return null
+  const rgb = Buffer.alloc(width * height * 3)
+  const topDown = (desc & 0x20) !== 0
+  for (let y = 0; y < height; y += 1) {
+    const srcRow = topDown ? y : height - 1 - y
+    for (let x = 0; x < width; x += 1) {
+      const s = start + (srcRow * width + x) * bytes
+      const d = (y * width + x) * 3
+      rgb[d] = buf[s + 2]
+      rgb[d + 1] = buf[s + 1]
+      rgb[d + 2] = buf[s]
+    }
+  }
+  return { rgb, width, height }
+}
+
+function runPovrayProcess(args, timeoutMs) {
+  return new Promise((resolvePromise) => {
+    let child
+    try {
+      child = spawn(povBinary(), args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    } catch (error) {
+      resolvePromise({ ok: false, error })
+      return
+    }
+    let stdout = ''
+    let stderr = ''
+    let settled = false
+    const finish = (result) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolvePromise(result)
+    }
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL') } catch {}
+      finish({ ok: false, timeout: true, error: new Error(`povray 超过 ${Math.round(timeoutMs / 1000)} 秒未完成`) })
+    }, timeoutMs)
+    child.stdout.on('data', (chunk) => { stdout = (stdout + chunk).slice(-6000) })
+    child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-6000) })
+    child.on('error', (error) => finish({ ok: false, error }))
+    child.on('close', (code, signal) => {
+      if (code === 0) finish({ ok: true, stdout, stderr })
+      else finish({ ok: false, exitCode: code, signal, error: new Error(`povray 退出码 ${code ?? signal}`), stderr: stderr || stdout })
+    })
+  })
+}
+
+/** Render one POV scene to an RGB buffer; temp files are cleaned up either way. */
+async function povRenderRgb(sceneText, width, height, quality) {
+  const q = POV_QUALITY[quality] || POV_QUALITY.standard
+  const dir = await mkdtemp(join(tmpdir(), 'cad-pov-'))
+  try {
+    const scenePath = join(dir, 'scene.pov')
+    const outPath = join(dir, 'out.tga')
+    writeFileSync(scenePath, sceneText)
+    const r = await runPovrayProcess([
+      `+I${scenePath}`, `+O${outPath}`, '+FT', `+W${width}`, `+H${height}`,
+      `+A${q.aa}`, '+AM2', '-D', '+P', '+Q9',
+    ], POV_TIMEOUT_MS)
+    if (!r.ok) return r
+    let raw
+    try {
+      raw = readFileSync(outPath)
+    } catch {
+      return { ok: false, error: new Error('povray 没有写出图像文件'), stderr: r.stderr }
+    }
+    const img = decodeTga(raw)
+    if (!img || img.width !== width || img.height !== height) {
+      return { ok: false, error: new Error('povray 输出的图像无法解析或尺寸不符'), stderr: r.stderr }
+    }
+    return { ok: true, rgb: img.rgb }
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {})
   }
 }
 
@@ -3431,6 +3994,7 @@ __out = {
     timedOut: { type: 'boolean' },
     warn: { type: 'string' },
     warnings: { type: 'array' },
+    installGuide: { type: 'object' },
   }
   const declaredOutput = (definition) => {
     const out = definition.output
@@ -3440,7 +4004,7 @@ __out = {
       ...out,
       schema: {
         ...schema,
-        description: schema.description || 'partial：列出的字段是稳定字段；失败对象另带 code/error/hint（有时 allowed/available/candidates），更多字段见 render 文本。',
+        description: schema.description || 'partial：列出的字段是稳定字段；失败对象另带 code/error/hint（有时 allowed/available/candidates/installGuide），更多字段见 render 文本。',
         properties: { ...OUT_FAIL_PROPS, ...(schema.properties ?? {}) },
       },
     }
@@ -3459,6 +4023,16 @@ __out = {
     output: declaredOutput(definition),
     execute: async (args, exec) => {
       const session = sessionOf(exec)
+      const firstUse = (out) => {
+        if (!out || typeof out !== 'object' || Array.isArray(out)) return out
+        const key = session || '__no-session__'
+        if (guideSeenSessions.has(key)) return out
+        guideSeenSessions.add(key)
+        if (out.installGuide) return out
+        const guide = installGuideFor(bridge)
+        return guide ? { ...out, installGuide: guide } : out
+      }
+      const out = await (async () => {
       // #66 item 6: a per-call timeout overrides the configured default for
       // this one tool invocation; it is stripped before the tool sees args.
       let callTimeout = null
@@ -3514,15 +4088,17 @@ __out = {
         }
         bridge.currentTimeoutMs = null
       }
+      })()
+      return firstUse(out)
     },
   }))
 
   tool({
     name: 'cad_studio_env',
-    description: 'Report the CAD Studio runtime: whether freecadcmd is available, its path, and the latest published scene.',
+    description: 'Report the CAD Studio runtime: whether freecadcmd is available, its path, whether the optional POV-Ray renderer is installed, and the latest published scene. When FreeCAD or POV-Ray is missing, includes installGuide (steps plus a prompt asking the user whether to install).',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     output: {
-      schema: { type: 'object', properties: { available: { type: 'boolean' }, binary: { type: 'string' }, scenes: { type: 'number' }, latest: { type: 'string' }, schemaVersion: { type: 'number' }, stateLegacy: { type: 'boolean' }, queue: { type: 'number' }, running: { type: 'number' }, runningTool: { type: 'string' }, runningSession: { type: 'string' }, elapsedMs: { type: 'number' } } },
+      schema: { type: 'object', properties: { available: { type: 'boolean' }, binary: { type: 'string' }, povray: { type: 'boolean' }, povrayBinary: { type: 'string' }, scenes: { type: 'number' }, latest: { type: 'string' }, schemaVersion: { type: 'number' }, stateLegacy: { type: 'boolean' }, queue: { type: 'number' }, running: { type: 'number' }, runningTool: { type: 'string' }, runningSession: { type: 'string' }, elapsedMs: { type: 'number' }, installGuide: { type: 'object' } } },
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
     },
     execute: async () => {
@@ -3532,7 +4108,16 @@ __out = {
       await bridge.hydrateHistory()
       const rows = bridge.listSceneRows()
       const base = bridge.status()
-      return { ...base, scenes: rows.length, latest: (bridge.latest && bridge.latest.id) || (rows[0] && rows[0].id) || '' }
+      const pov = povrayStatus()
+      const guide = installGuideFor(bridge)
+      return {
+        ...base,
+        scenes: rows.length,
+        latest: (bridge.latest && bridge.latest.id) || (rows[0] && rows[0].id) || '',
+        povray: pov.available,
+        povrayBinary: pov.binary,
+        ...(guide ? { installGuide: guide } : {}),
+      }
     },
   })
 
@@ -3844,7 +4429,7 @@ __out = {
 
   tool({
     name: 'cad_studio_doctor',
-    description: 'Environment self-check for CAD Studio: reports every prerequisite (FreeCAD/OCCT kernel, data directory, disk space, model directory) with what is wrong, what to do about it, and which capabilities are currently available. Run this before blaming a modelling failure on the model.',
+    description: 'Environment self-check for CAD Studio: reports every prerequisite (FreeCAD/OCCT kernel, optional POV-Ray renderer, data directory, disk space, model directory) with what is wrong, what to do about it, and which capabilities are currently available. When something is missing, the result also carries installGuide — ask the user whether to install it. Run this before blaming a modelling failure on the model.',
     parameters: {
       type: 'object',
       properties: {},
@@ -3854,6 +4439,7 @@ __out = {
     execute: async () => {
       const diag = diagnose(bridge, bridge.getConfig())
       const st = bridge.status()
+      const guide = installGuideFor(bridge)
       return {
         ready: diag.ready,
         kernel: diag.kernel.available ? [diag.kernel.binary, diag.kernel.version].filter(Boolean).join(' · ') : '',
@@ -3868,17 +4454,19 @@ __out = {
         elapsedMs: st.elapsedMs,
         schemaVersion: st.schemaVersion,
         stateLegacy: st.stateLegacy,
+        ...(guide ? { installGuide: guide } : {}),
       }
     },
   })
 
   tool({
     name: 'cad_studio_setup',
-    description: 'Check whether freecadcmd is installed and, when it is missing, install FreeCAD through the system package manager (apt/dnf/pacman/brew on Linux/macOS, winget/choco on Windows). action=check reports binary, version, package manager and the exact command; action=install starts the installer in the background and returns at once (needs root on apt); action=status reports progress and the tail of the installer output.',
+    description: 'Check whether freecadcmd (required kernel) or the optional povray renderer is installed, and when missing install it through the system package manager (apt/dnf/pacman/brew on Linux/macOS, winget/choco on Windows; POV-Ray has verified packages on apt/dnf/pacman/brew only). action=check reports binary, version, package manager, exact command and, when missing, installGuide with steps and a user prompt to ask about installing; action=install starts the installer in the background and returns at once (needs root on apt); action=status reports progress and the tail of the installer output. component defaults to freecad; pass "povray" for the optional ray-traced renderer.',
     parameters: {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['check', 'install', 'status'], description: 'check (default), install (starts a background install and returns at once), or status (progress of that install).' },
+        component: { type: 'string', enum: ['freecad', 'povray'], description: 'Which component: "freecad" (default, required kernel) or "povray" (optional ray-traced renderer used by renderer:"povray").' },
       },
       additionalProperties: false,
     },
@@ -3886,6 +4474,7 @@ __out = {
       schema: {
         type: 'object',
         properties: {
+          component: { type: 'string' },
           available: { type: 'boolean' },
           binary: { type: 'string' },
           version: { type: 'string' },
@@ -3896,21 +4485,27 @@ __out = {
           installed: { type: 'boolean' },
           alreadyInstalled: { type: 'boolean' },
           log: { type: 'string' },
+          installGuide: { type: 'object' },
         },
       },
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
     },
     execute: async (args) => {
+      const component = args.component || 'freecad'
+      const status = component === 'povray' ? povrayStatus() : setupStatus(bridge)
+      const guide = status.available ? null : installGuideFor(bridge, { components: [component] })
       if ((args.action || 'check') === 'install') {
-        const out = startInstallFreeCad(bridge)
-        const clean = { ...out }
-        for (const key of ['log', 'reason']) if (!clean[key]) delete clean[key]
+        const out = startInstall(bridge, { component })
+        const clean = { ...out, component }
+        for (const key of ['log', 'reason', 'source']) if (!clean[key]) delete clean[key]
         clean.installed = Boolean(clean.available) && !clean.alreadyInstalled
+        if (guide && !clean.installGuide) clean.installGuide = guide
         return clean
       }
-      const out = setupStatus(bridge)
-      const clean = { ...out }
+      const clean = { ...status, component }
+      for (const key of ['source']) if (!clean[key]) delete clean[key]
       if (!clean.reason) delete clean.reason
+      if (guide) clean.installGuide = guide
       return clean
     },
   })
@@ -4821,6 +5416,26 @@ __out = {"ok": True, "parts": __parts, "instances": __instances}
     additionalProperties: false,
   }
 
+  // renderer:"povray" turns the same geometry into a POV-Ray scene and spawns
+  // the external povray binary (PATH or CAD_STUDIO_POVRAY). These are optional
+  // parameters on the existing tools, not a new tool and not a FreeCAD addon.
+  const POV_RENDER_PROPS = {
+    renderer: { type: 'string', enum: ['raster', 'povray'], description: 'Renderer: "raster" (default; built-in zero-dependency shaded preview) or "povray" (ray-traced image with area lights, soft shadows and a reflective floor; needs the povray executable in PATH or CAD_STUDIO_POVRAY, spawned as a child process).' },
+    lighting: { type: 'string', enum: ['studio', 'dramatic', 'soft'], description: 'Light rig for renderer:"povray" (default "studio").' },
+    quality: { type: 'string', enum: ['draft', 'standard', 'high'], description: 'Sampling quality for renderer:"povray" (default "standard").' },
+  }
+  const POV_FLOOR_PROP = { type: 'boolean', description: 'Draw a reflective floor for renderer:"povray" (default true).' }
+
+  const failFromPov = (r) => {
+    const err = r?.error
+    if (err?.code === 'ENOENT') {
+      return fail('unavailable', `没有找到 povray 可执行文件（${process.env.CAD_STUDIO_POVRAY || povBinary()}）`, '安装 POV-Ray 3.7 并让 povray 在 PATH 中（Linux: apt-get install povray；macOS: brew install povray；Windows: 安装后把 povray.exe 的目录加入 PATH），或设置 CAD_STUDIO_POVRAY 为可执行文件路径；省略 renderer 用默认光栅渲染', { available: ['raster'], installGuide: installGuideFor(bridge, { components: ['povray'] }) })
+    }
+    if (r?.timeout) return fail('render_failed', 'povray 渲染超时（180 秒）', '降低 size/quality，减少 steps（animate）或改用默认的 raster 渲染')
+    const detail = String(r?.stderr || r?.stdout || '').trim().slice(-1200)
+    return fail('render_failed', `povray 渲染失败：${err?.message || '未知错误'}`, detail || '检查 povray 是否能在本机正常运行（povray --version）；需要时改用默认的 raster 渲染')
+  }
+
   // Resolve a geometry source to parts+instances for the rasteriser. An
   // assembly is solved in JS (assembleScene) — the same numbers the panel
   // shows; anything else runs the kernel once and meshes `_shapes`.
@@ -4841,7 +5456,7 @@ __out = {"ok": True, "parts": __parts, "instances": __instances}
 
   tool({
     name: 'cad_studio_render',
-    description: 'Render a shaded 3D PNG of a model document, source file, assembly or FreeCAD Python code. Instances keep their part colours (a palette when unset); a directional light + pinhole camera give a simple 3D look. The default 3/4 view fits the geometry, and the returned camera can be passed to cad_studio_animate to keep the same view. Read-only: never publishes a scene.',
+    description: 'Render a shaded 3D PNG of a model document, source file, assembly or FreeCAD Python code. Instances keep their part colours (a palette when unset); a directional light + pinhole camera give a simple 3D look. Pass renderer:"povray" for a ray-traced image (area lights, soft shadows, reflective floor; spawns the external povray binary). The default 3/4 view fits the geometry, and the returned camera can be passed to cad_studio_animate to keep the same view. Read-only: never publishes a scene.',
     parameters: {
       type: 'object',
       properties: {
@@ -4850,6 +5465,8 @@ __out = {"ok": True, "parts": __parts, "instances": __instances}
         size: { type: 'string', description: 'Image size WxH, e.g. "720x540" (default 720x540).' },
         output: { type: 'string', description: 'Absolute .png path. Default: a temp file under the data directory.' },
         colors: { type: 'boolean', description: 'Use part colours (default true). false = uniform grey.' },
+        ...POV_RENDER_PROPS,
+        floor: POV_FLOOR_PROP,
         overwrite: { type: 'boolean', description: 'Overwrite output if it exists (default false).' },
       },
       additionalProperties: false,
@@ -4876,6 +5493,7 @@ __out = {"ok": True, "parts": __parts, "instances": __instances}
             },
           },
           published: { type: 'boolean' },
+          renderer: { type: 'string', description: '"raster" or "povray"' },
         },
       },
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
@@ -4888,14 +5506,39 @@ __out = {"ok": True, "parts": __parts, "instances": __instances}
       const geo = await renderSceneFrom(srcInfo)
       if (!geo) return fail('bad-input', '没有可渲染的几何')
       if (geo.error) return failFrom(geo)
-      const rendered = renderGeometry(geo.parts, geo.instances, {
-        width: size.width,
-        height: size.height,
-        camera: args.camera,
-        colors: args.colors,
-      })
-      if (!rendered) return fail('bad-input', '没有可渲染的三角形：几何为空（检查 source / model / assembly）')
-      const png = encodePng(rendered.rgb, rendered.width, rendered.height)
+      const renderer = args.renderer === 'povray' ? 'povray' : 'raster'
+      let rgb
+      let triangles
+      let camera
+      if (renderer === 'povray') {
+        const scene = buildPovScene(geo.parts, geo.instances, {
+          width: size.width,
+          height: size.height,
+          camera: args.camera,
+          colors: args.colors,
+          lighting: args.lighting,
+          quality: args.quality,
+          floor: args.floor,
+        })
+        if (!scene) return fail('bad-input', '没有可渲染的三角形：几何为空（检查 source / model / assembly）')
+        const r = await povRenderRgb(scene.pov, size.width, size.height, args.quality)
+        if (!r.ok) return failFromPov(r)
+        rgb = r.rgb
+        triangles = scene.triangles
+        camera = scene.camera
+      } else {
+        const rendered = renderGeometry(geo.parts, geo.instances, {
+          width: size.width,
+          height: size.height,
+          camera: args.camera,
+          colors: args.colors,
+        })
+        if (!rendered) return fail('bad-input', '没有可渲染的三角形：几何为空（检查 source / model / assembly）')
+        rgb = rendered.rgb
+        triangles = rendered.triangles
+        camera = rendered.camera
+      }
+      const png = encodePng(rgb, size.width, size.height)
       let outPath
       if (typeof args.output === 'string' && args.output.trim()) {
         outPath = resolve(args.output.trim())
@@ -4909,36 +5552,83 @@ __out = {"ok": True, "parts": __parts, "instances": __instances}
       return {
         ok: true,
         image: outPath,
-        width: rendered.width,
-        height: rendered.height,
-        triangles: rendered.triangles,
+        width: size.width,
+        height: size.height,
+        triangles,
         bytes: png.length,
-        camera: rendered.camera,
+        camera,
         published: false,
+        renderer,
       }
     },
   })
 
+  const EASINGS = {
+    linear: (x) => x,
+    'ease-in': (x) => x * x,
+    'ease-out': (x) => 1 - (1 - x) * (1 - x),
+    'ease-in-out': (x) => (x < 0.5 ? 2 * x * x : 1 - ((-2 * x + 2) ** 2) / 2),
+    smoothstep: (x) => x * x * (3 - 2 * x),
+  }
+  const EASING_NAMES = Object.keys(EASINGS)
+  const LOOP_NAMES = ['once', 'repeat', 'pingpong']
+  const KEY_ITEM_SCHEMA = {
+    type: 'object',
+    properties: {
+      t: { type: 'number', minimum: 0, maximum: 1, description: 'Normalized time in 0..1 over one pass (not seconds).' },
+      value: { type: 'number', description: 'Joint value at this key (degrees or mm); clamped to the joint range.' },
+      easing: { type: 'string', enum: EASING_NAMES, description: 'Ease from this key toward the next (default: the track/global easing).' },
+    },
+    required: ['t', 'value'],
+    additionalProperties: false,
+  }
+  const easeValue = (name, x) => (EASINGS[name] ?? EASINGS.linear)(Math.min(1, Math.max(0, x)))
+  // Value of one track at normalized phase: a from→to ramp (eased as a whole)
+  // or piecewise keyframes (each segment eased by its starting key / the track).
+  const valueOnTrack = (p, phase) => {
+    if (!p.keys) return p.from + (p.to - p.from) * easeValue(p.easing, phase)
+    const ks = p.keys
+    if (phase <= ks[0].t) return ks[0].value
+    if (phase >= ks[ks.length - 1].t) return ks[ks.length - 1].value
+    for (let i = 0; i < ks.length - 1; i += 1) {
+      const a = ks[i], b = ks[i + 1]
+      if (phase >= a.t && phase <= b.t) {
+        const x = (phase - a.t) / (b.t - a.t)
+        return a.value + (b.value - a.value) * easeValue(a.easing ?? p.easing, x)
+      }
+    }
+    return ks[ks.length - 1].value
+  }
+
   tool({
     name: 'cad_studio_animate',
-    description: 'Animate an assembly joint: step through `steps` poses from `from` to `to` (degrees for revolute, mm for linear), render each pose with the shaded 3D renderer and write a looping GIF (and optionally the per-frame PNGs). Use `joint` (one id) or `joints` ([{id,from,to}]) to drive one or several joints; omit both to animate every joint. Read-only: never publishes a scene.',
+    description: 'Animate an assembly joint: step through `steps` poses along a timeline, render each pose with the shaded 3D renderer and write a looping GIF (and optionally the per-frame PNGs). Drive each joint with a from→to ramp (degrees for revolute, mm for linear) or keyframes (`keys: [{t, value, easing?}]`, t in 0..1; `easing` = linear|ease-in|ease-out|ease-in-out|smoothstep). `loop` controls the timeline: once (default, frames span 0..1), repeat (one full cycle without a duplicate end frame) or pingpong (0→1→0). Pass renderer:"povray" for ray-traced frames (area lights, soft shadows, reflective floor; spawns the external povray binary once per frame — use quality:"draft" and modest steps for previews). Use `joint` (one id) or `joints` ([{id,from,to}|{id,keys}]) to drive one or several joints; omit both to animate every joint. Read-only: never publishes a scene.',
     parameters: {
       type: 'object',
       properties: {
         assembly: { type: 'string', description: 'Assembly id (asm-3) or its unique title.' },
-        joint: { type: 'string', description: 'Joint id to animate. Default: every joint of the assembly.' },
+        joint: { type: 'string', description: 'Joint id to animate. Default: every joint of the assembly. Top-level `keys` requires naming one joint.' },
         joints: {
           type: 'array',
           items: {
             type: 'object',
-            properties: { id: { type: 'string', description: 'Joint id.' }, from: { type: 'number', description: 'Start value (degrees for revolute, mm for linear).' }, to: { type: 'number', description: 'End value (degrees for revolute, mm for linear).' } },
+            properties: {
+              id: { type: 'string', description: 'Joint id.' },
+              from: { type: 'number', description: 'Start value (degrees for revolute, mm for linear).' },
+              to: { type: 'number', description: 'End value (degrees for revolute, mm for linear).' },
+              keys: { type: 'array', items: KEY_ITEM_SCHEMA, description: 'Keyframes for this joint (alternative to from/to; t strictly increasing 0..1).' },
+              easing: { type: 'string', enum: EASING_NAMES, description: 'Easing for this joint (overrides top-level easing).' },
+            },
             required: ['id'],
             additionalProperties: false,
           },
-          description: 'Several joints to animate together, each with its own from/to.',
+          description: 'Several joints to animate together, each with its own from/to or keys. With a hierarchy, parent and child tracks may be phased independently (e.g. hip and knee).',
         },
         from: { type: 'number', description: 'Start value for the single `joint` (degrees or mm). Default: joint min.' },
         to: { type: 'number', description: 'End value for the single `joint`. Default: joint max.' },
+        keys: { type: 'array', items: KEY_ITEM_SCHEMA, description: 'Keyframes for the single `joint` (alternative to from/to; requires `joint` when several joints exist).' },
+        easing: { type: 'string', enum: EASING_NAMES, description: 'Default easing between from/to endpoints or between keys (default linear).' },
+        loop: { type: 'string', enum: LOOP_NAMES, description: 'Timeline reach: once (default, frames span 0..1), repeat (one full cycle, wraps to the first frame) or pingpong (0→1→0).' },
         steps: { type: 'number', description: 'Number of frames (default 24, clamped to 2..240).' },
         camera: RENDER_CAMERA_PROPS,
         size: { type: 'string', description: 'Frame size WxH, e.g. "720x540" (default 720x540).' },
@@ -4946,6 +5636,8 @@ __out = {"ok": True, "parts": __parts, "instances": __instances}
         frames: { type: 'string', description: 'Optional directory: also write frame-000.png ... for every pose.' },
         fps: { type: 'number', description: 'GIF frame rate (default 12).' },
         colors: { type: 'boolean', description: 'Use part colours (default true).' },
+        ...POV_RENDER_PROPS,
+        floor: POV_FLOOR_PROP,
         overwrite: { type: 'boolean', description: 'Overwrite gif/frames if they exist (default false).' },
       },
       required: ['assembly'],
@@ -4965,6 +5657,9 @@ __out = {"ok": True, "parts": __parts, "instances": __instances}
           delayCs: { type: 'number' },
           camera: { type: 'object' },
           published: { type: 'boolean' },
+          loop: { type: 'string', description: 'Timeline mode used: once, repeat or pingpong.' },
+          easing: { type: 'string', description: 'Default easing used for tracks without a per-joint easing.' },
+          renderer: { type: 'string', description: '"raster" or "povray"' },
         },
       },
       render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }],
@@ -4986,24 +5681,75 @@ __out = {"ok": True, "parts": __parts, "instances": __instances}
       const all = record.joints || []
       if (!all.length) return fail('bad-input', `装配 ${record.id} 没有关节：先用 cad_studio_joint 声明一个关节`, undefined, { available: [] })
       const clampTo = (joint, value) => Math.min(joint.max, Math.max(joint.min, value))
+      const easingName = args.easing === undefined ? 'linear' : String(args.easing).trim()
+      if (!Object.hasOwn(EASINGS, easingName)) return fail('bad-input', `不支持的 easing：${args.easing}`, undefined, { available: EASING_NAMES })
+      const loop = args.loop === undefined ? 'once' : String(args.loop).trim()
+      if (!LOOP_NAMES.includes(loop)) return fail('bad-input', `不支持的 loop：${args.loop}`, undefined, { available: LOOP_NAMES })
+      const easeFor = (raw) => {
+        const name = raw === undefined ? easingName : String(raw).trim()
+        return Object.hasOwn(EASINGS, name) ? name : null
+      }
+      const parseKeys = (raw, joint) => {
+        if (!Array.isArray(raw) || !raw.length) return { error: 'keys 必须是非空数组：[{t: 0..1, value, easing?}]' }
+        const keys = []
+        for (let i = 0; i < raw.length; i += 1) {
+          const k = raw[i] ?? {}
+          const at = Number(k.t)
+          const value = Number(k.value)
+          if (!Number.isFinite(at) || at < 0 || at > 1) return { error: `keys[${i}].t 必须在 0..1 之间（0=起点，1=终点）` }
+          if (!Number.isFinite(value)) return { error: `keys[${i}].value 必须是数字（度或毫米）` }
+          if (keys.length && at <= keys[keys.length - 1].t) return { error: `keys 的 t 必须严格递增：keys[${i}].t=${at}` }
+          let easing
+          if (k.easing !== undefined) {
+            easing = easeFor(k.easing)
+            if (!easing) return { error: `keys[${i}].easing 不支持：${k.easing}`, available: EASING_NAMES }
+          }
+          keys.push({ t: at, value: clampTo(joint, value), ...(easing ? { easing } : {}) })
+        }
+        return { keys }
+      }
       const plan = []
+      const addTrack = (joint, spec) => {
+        let easing = easingName
+        if (spec.easing !== undefined) {
+          easing = easeFor(spec.easing)
+          if (!easing) return fail('bad-input', `关节 ${joint.id} 的 easing 不支持：${spec.easing}`, undefined, { available: EASING_NAMES })
+        }
+        if (spec.keys !== undefined) {
+          if (spec.from !== undefined || spec.to !== undefined) {
+            return fail('bad-input', `关节 ${joint.id} 的 keys 不能和 from/to 同时用：二选一`, '关键帧用 keys；线性往返用 from/to')
+          }
+          const parsed = parseKeys(spec.keys, joint)
+          if (parsed.error) return fail('bad-input', `关节 ${joint.id} 的 ${parsed.error}`, undefined, parsed.available ? { available: parsed.available } : undefined)
+          plan.push({ joint, keys: parsed.keys, easing })
+          return null
+        }
+        const from = Number.isFinite(Number(spec.from)) ? Number(spec.from) : joint.min
+        const to = Number.isFinite(Number(spec.to)) ? Number(spec.to) : joint.max
+        plan.push({ joint, from: clampTo(joint, from), to: clampTo(joint, to), easing })
+        return null
+      }
       if (Array.isArray(args.joints) && args.joints.length) {
+        if (args.keys !== undefined || args.from !== undefined || args.to !== undefined) {
+          return fail('bad-input', '给了 joints 就别再给顶层 from/to/keys：每个关节的区间或关键帧写在 joints 项里', '单关节用 joint + from/to 或 joint + keys')
+        }
         for (const spec of args.joints) {
           const j = all.find((x) => x.id === spec.id)
           if (!j) return fail('bad-input', `装配里没有这个关节：${spec.id}`, undefined, { available: all.map((x) => x.id) })
-          const from = Number.isFinite(Number(spec.from)) ? Number(spec.from) : j.min
-          const to = Number.isFinite(Number(spec.to)) ? Number(spec.to) : j.max
-          plan.push({ joint: j, from: clampTo(j, from), to: clampTo(j, to) })
+          const bad = addTrack(j, spec)
+          if (bad) return bad
         }
       } else {
         const targets = typeof args.joint === 'string' && args.joint.trim()
           ? all.filter((j) => j.id === args.joint.trim())
           : all
         if (!targets.length) return fail('bad-input', `装配里没有这个关节：${args.joint}`, undefined, { available: all.map((x) => x.id) })
+        if (args.keys !== undefined && targets.length !== 1) {
+          return fail('bad-input', '顶层 keys 只能配 `joint` 指定一个关节；多关节请用 joints 项各自的 keys', undefined, { available: targets.map((j) => j.id) })
+        }
         for (const j of targets) {
-          const from = Number.isFinite(Number(args.from)) ? Number(args.from) : j.min
-          const to = Number.isFinite(Number(args.to)) ? Number(args.to) : j.max
-          plan.push({ joint: j, from: clampTo(j, from), to: clampTo(j, to) })
+          const bad = addTrack(j, args)
+          if (bad) return bad
         }
       }
       const fps = Math.max(1, Math.min(60, Number(args.fps) || 12))
@@ -5020,35 +5766,66 @@ __out = {"ok": True, "parts": __parts, "instances": __instances}
       if (frameDir && existsSync(join(frameDir, 'frame-000.png')) && args.overwrite !== true) {
         return fail('conflict', `帧目录里已有 frame-000.png：${frameDir}`, '加 overwrite:true 覆盖，或换一个 frames 目录', { candidates: [join(frameDir, 'frame-000.png')] })
       }
+      const renderer = args.renderer === 'povray' ? 'povray' : 'raster'
+      const gifPalette = renderer === 'povray' ? POV_GIF_PALETTE : GIF_PALETTE
       const frames = []
       let frozenCamera = null
       let triangles = 0
       for (let k = 0; k < steps; k += 1) {
-        const t = k / (steps - 1)
+        // once: both endpoints inclusive; repeat/pingpong: a full loop in
+        // `steps` frames, so frame steps-1 -> 0 wraps without a duplicate pose.
+        let phase = k / (steps - 1)
+        if (loop === 'repeat') phase = k / steps
+        else if (loop === 'pingpong') {
+          const u = k / steps
+          phase = u < 0.5 ? u * 2 : (1 - u) * 2
+        }
         const rec = { ...record, joints: record.joints.map((j) => ({ ...j })) }
         for (const p of plan) {
           const target = rec.joints.find((x) => x.id === p.joint.id)
-          if (target) target.value = p.from + (p.to - p.from) * t
+          if (target) target.value = valueOnTrack(p, phase)
         }
         const scene = assembleScene(rec)
-        const rendered = renderGeometry(scene.parts, scene.instances, {
-          width: size.width,
-          height: size.height,
-          camera: frozenCamera ?? args.camera,
-          colors: args.colors,
-        })
-        if (!rendered) return fail('bad-input', '没有可渲染的三角形：装配没有几何')
-        if (!frozenCamera) frozenCamera = rendered.camera
-        triangles = rendered.triangles
+        let rgb
+        let renderedCamera
+        if (renderer === 'povray') {
+          const povScene = buildPovScene(scene.parts, scene.instances, {
+            width: size.width,
+            height: size.height,
+            camera: frozenCamera ?? args.camera,
+            colors: args.colors,
+            lighting: args.lighting,
+            quality: args.quality,
+            floor: args.floor,
+          })
+          if (!povScene) return fail('bad-input', '没有可渲染的三角形：装配没有几何')
+          const r = await povRenderRgb(povScene.pov, size.width, size.height, args.quality)
+          if (!r.ok) return failFromPov(r)
+          rgb = r.rgb
+          renderedCamera = povScene.camera
+          triangles = povScene.triangles
+        } else {
+          const rendered = renderGeometry(scene.parts, scene.instances, {
+            width: size.width,
+            height: size.height,
+            camera: frozenCamera ?? args.camera,
+            colors: args.colors,
+          })
+          if (!rendered) return fail('bad-input', '没有可渲染的三角形：装配没有几何')
+          rgb = rendered.rgb
+          renderedCamera = rendered.camera
+          triangles = rendered.triangles
+        }
+        if (!frozenCamera) frozenCamera = renderedCamera
         if (frameDir) {
           const fp = join(frameDir, `frame-${String(k).padStart(3, '0')}.png`)
           mkdirSync(dirname(fp), { recursive: true })
-          writeFileSync(fp, encodePng(rendered.rgb, rendered.width, rendered.height))
+          writeFileSync(fp, encodePng(rgb, size.width, size.height))
         }
-        frames.push(gifIndex(rendered.rgb, rendered.width, rendered.height))
+        frames.push(gifIndex(rgb, size.width, size.height, gifPalette))
       }
       mkdirSync(dirname(gifPath), { recursive: true })
-      writeFileSync(gifPath, encodeGif(frames, size.width, size.height, delayCs))
+      writeFileSync(gifPath, encodeGif(frames, size.width, size.height, delayCs, gifPalette))
       return {
         ok: true,
         gif: gifPath,
@@ -5060,6 +5837,9 @@ __out = {"ok": True, "parts": __parts, "instances": __instances}
         delayCs,
         camera: frozenCamera,
         published: false,
+        loop,
+        easing: easingName,
+        renderer,
         ...(frameDir ? { frameDir } : {}),
       }
     },
@@ -5217,7 +5997,7 @@ __out = {"ok": True, "parts": __parts, "instances": __instances}
         follow: { type: 'boolean', description: 'Watch the part files and rebuild automatically when one changes. Off by default: the panel reports drift, and a person clicks 重建. Auto-fire is for a build loop, not for someone orbiting the model.' },
         joints: {
           type: 'array',
-          description: 'Joints to declare up front: [{id?, instance, type:"revolute"|"linear"|"cylindrical"|"planar"|"ball", axis?, origin?, value?, min?, max?}]. Rotating about the instance centre is the default; pass origin for a hinge.',
+          description: 'Joints to declare up front: [{id?, instance, type:"revolute"|"linear"|"cylindrical"|"planar"|"ball", axis?, origin?, value?, min?, max?, parent?}]. Rotating about the instance centre is the default; pass origin for a hinge. Pass parent (another joint id) to link this joint into a kinematic chain; axis/origin stay in the rest frame, and each instance may carry only one joint in hierarchy mode.',
           items: {
             type: 'object',
             properties: {
@@ -5229,6 +6009,7 @@ __out = {"ok": True, "parts": __parts, "instances": __instances}
               value: { type: 'number' },
               min: { type: 'number' },
               max: { type: 'number' },
+              parent: { type: 'string' },
             },
             required: ['instance'],
           },
@@ -5392,7 +6173,7 @@ __out = {"ok": True, "parts": __parts, "instances": __instances}
         id: record.id,
         title: record.title,
         explode: 0,
-        joints: record.joints.map((j) => ({ id: j.id, instance: j.instance, type: j.type, value: round6(j.value), min: round6(j.min), max: round6(j.max) })),
+        joints: record.joints.map((j) => ({ id: j.id, instance: j.instance, type: j.type, value: round6(j.value), min: round6(j.min), max: round6(j.max), ...(j.parent ? { parent: j.parent } : {}) })),
       }
       // persist() only rewrites state.json; the scene file was written at publish
       // time, when assembly was still null. Without this write a panel reload (or
@@ -5663,7 +6444,7 @@ __out = {"ok": True, "parts": __parts, "instances": __instances}
 
   tool({
     name: 'cad_studio_joint',
-    description: 'Declare, list or remove joints on a published assembly. A revolute joint rotates its instance about (axis, origin); a linear joint slides it along axis. Driving a joint republishes the scene.',
+    description: 'Declare, list or remove joints on a published assembly. A revolute joint rotates its instance about (axis, origin); a linear joint slides it along axis. Pass `parent` to hang this joint off another joint: the child then rides the parent chain (axis/origin are in the rest frame), so a robot arm or pedalling leg moves as one linked mechanism. Each instance may have at most one joint while a hierarchy is in use. Driving a joint republishes the scene.',
     parameters: {
       type: 'object',
       properties: {
@@ -5678,6 +6459,7 @@ __out = {"ok": True, "parts": __parts, "instances": __instances}
         min: { type: 'number', description: 'Lower end of the travel range: degrees for revolute, mm for linear. Driving clamps to it.' },
         max: { type: 'number', description: 'Upper end of the travel range (same unit as min).' },
         id: { type: 'string', description: 'Joint id: set creates/uses this id (default revolute-1 / linear-1), remove picks the joint to drop. `joint` is accepted as an alias.' },
+        parent: { type: 'string', description: 'Parent joint id (set): this joint rides the parent joint\'s motion. Axis and origin remain in the undeformed rest frame of the assembly. Omit to make it a root. In hierarchy mode each instance may carry only one joint; joints already used as a parent by another joint cannot be removed until their children are removed or re-parented.' },
       },
       additionalProperties: false,
     },
@@ -5702,14 +6484,19 @@ __out = {"ok": True, "parts": __parts, "instances": __instances}
           title: record.title,
           sceneId: record.sceneId,
           explode: record.explode,
-          joints: record.joints.map((j) => ({ id: j.id, instance: j.instance, type: j.type, axis: j.axis.map(round6), origin: j.origin.map(round6), value: round6(j.value), min: round6(j.min), max: round6(j.max) })),
+          joints: record.joints.map((j) => ({ id: j.id, instance: j.instance, type: j.type, axis: j.axis.map(round6), origin: j.origin.map(round6), value: round6(j.value), min: round6(j.min), max: round6(j.max), ...(j.parent ? { parent: j.parent } : {}) })),
         }
       }
       if (mode === 'remove') {
         const before = record.joints.length
+        if (!record.joints.some((j) => j.id === joint)) return { ok: false, code: 'missing', error: `没有这个关节：${joint ?? '(未指定)'}` }
+        // Removing a joint that other joints hang off would orphan or silently
+        // detach a chain. Refuse and name the children so the caller can fix
+        // the hierarchy deliberately.
+        const kids = record.joints.filter((j) => j.parent === joint)
+        if (kids.length) return { ok: false, code: 'conflict', error: `关节 ${joint} 还有子关节（${kids.map((j) => j.id).join(', ')}）：先移除它们或改挂 parent 再删`, hint: '先 cad_studio_joint set 给子关节换 parent 或 remove 子关节' }
         const editRm = bridge.beginAssemblyEdit(record, 'joint remove')
         record.joints = record.joints.filter((j) => j.id !== joint)
-        if (record.joints.length === before) return { ok: false, code: 'missing', error: `没有这个关节：${joint ?? '(未指定)'}` }
         const published = await bridge.republishAssembly(record)
         bridge.endAssemblyEdit(editRm, record)
         return { ok: true, assembly: record.id, removed: joint, sceneId: published.id, joints: record.joints.length }
@@ -5727,7 +6514,7 @@ __out = {"ok": True, "parts": __parts, "instances": __instances}
         ok: true,
         assembly: record.id,
         sceneId: published.id,
-        joint: { id: stored.id, instance: stored.instance, type: stored.type, axis: stored.axis.map(round6), origin: stored.origin.map(round6), value: round6(stored.value), min: round6(stored.min), max: round6(stored.max) },
+        joint: { id: stored.id, instance: stored.instance, type: stored.type, axis: stored.axis.map(round6), origin: stored.origin.map(round6), value: round6(stored.value), min: round6(stored.min), max: round6(stored.max), ...(stored.parent ? { parent: stored.parent } : {}) },
         joints: record.joints.length,
       }
     },
@@ -7804,8 +8591,11 @@ __out = {"ok": True, "exported": ${targetJson}, "volume": round(scene.Volume, 3)
         // The panel's "install FreeCAD" button; same code path as the tool so
         // both report identical fields.
         let action = 'check'
-        try { action = (await bodyOf()).action || 'check' } catch {}
-        const out = action === 'install' ? startInstallFreeCad(bridge) : setupStatus(bridge)
+        let component = 'freecad'
+        try { const b = await bodyOf(); action = b.action || 'check'; component = b.component || 'freecad' } catch {}
+        const out = action === 'install'
+          ? startInstall(bridge, { component })
+          : (component === 'povray' ? povrayStatus() : setupStatus(bridge))
         return send(200, JSON.stringify(out))
       }
 
@@ -7904,7 +8694,7 @@ __out = {"ok": True, "exported": ${targetJson}, "volume": round(scene.Volume, 3)
           title: a.title,
           sceneId: a.sceneId,
           explode: a.explode,
-          joints: (a.joints || []).map((j) => ({ id: j.id, instance: j.instance, type: j.type, value: round6(j.value), min: round6(j.min), max: round6(j.max) })),
+          joints: (a.joints || []).map((j) => ({ id: j.id, instance: j.instance, type: j.type, value: round6(j.value), min: round6(j.min), max: round6(j.max), ...(j.parent ? { parent: j.parent } : {}) })),
         }))
         return send(200, JSON.stringify({ assemblies: list }))
       }
