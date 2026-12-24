@@ -1,3 +1,22 @@
+## 0.52.0
+
+可动机构基础能力（沿用现有工具，不新增工具，仍 31 个）：
+
+- **关节父子层级**：`joints[]` 与 `cad_studio_joint` 增加可选 `parent`（指向已存在的父关节）；驱动父关节时子实例连同其轴/原点一起变换（`assembleScene` 递归累积父链的世界姿态；旋转绕父链移动后的轴、平移沿父链方向叠加），子关节自身驱动只动自己的实例。`joint {action:"list"}`、`drive` 与装配序列化都回传 `parent`；省略/清空 `parent` 回到独立关节。未知父关节、自身作父、成环、层级模式下同实例多关节（含进入层级前已存在的多关节实例）都返回 `bad-input`（带 `available` / 说明），失败不改动链；删除仍有子关节的父关节返回 `conflict` 并列出子关节；重建时丢失父关节的子关节会回到 root。
+- **关键帧动画 + 缓动 + 循环**：`cad_studio_animate` 除 `from`/`to` 外支持 `keys: [{t, value, easing?}]`（`t` 0..1 严格递增；`keys` 与 `from`/`to` 互斥，顶层 `keys` 仅允许单目标 `joint`）；`easing` 可选 `linear` / `ease-in` / `ease-out` / `ease-in-out` / `smoothstep`（可顶层也可逐 key，逐 key 覆盖该段）；`loop` 可选 `once` / `repeat` / `pingpong`（`repeat` 相位 `k/steps` 让末帧接回首帧，`pingpong` `k/steps` 三角波避免重复端点）；省略时仍为 `once` + `linear`、`from`/`to` 旧行为。输出新增 `loop`/`easing`，未知枚举 `bad-input` 带 `allowed`，越界/乱序 `t` 也报 `bad-input`。
+- **文档与回归**：README 能力表/已知限制/Agent 约定/接口约定同步（708 条基线）；test/harness.mjs 增加 22 条：层级链的姿态/平移父链/回传 parent/持久化、各类非法父与冲突、关键帧三角往返、ease-in 中点验证、pingpong/repeat 闭环、keys 与 from/to 互斥、乱序/越界 `t`、未知 easing/loop 的 `allowed`（8s 局部 ctx 捕获路由供 `loadSceneGeom` 使用）。
+
+## 0.51.0
+
+FreeCAD 出图路径完善：`cad_studio_render` / `cad_studio_animate` 增加可选的 POV-Ray 渲染器（沿用现有接口的新参数，不新增工具）：
+
+- **`renderer:"povray"`**：把同一批世界坐标三角网格生成 POV-Ray 3.7 场景（`mesh2`、面积光 + 柔阴影、反射地板、渐变天空），由插件 spawn 外部 `povray` 渲染 TGA 后复用现有 PNG/GIF 编码器落盘；不安装、不加载任何 FreeCAD addon，FreeCAD 仍是建模内核。可执行文件查找：`CAD_STUDIO_POVRAY` 环境变量或 PATH；缺失返回 `unavailable` + `allowed:["raster"]`，异常/超时返回新错误码 `render_failed`，默认 `renderer:"raster"` 行为不变。
+- **新可选参数**：`lighting`（`studio`/`dramatic`/`soft`，默认 `studio`）、`quality`（`draft`/`standard`/`high`，默认 `standard`）、`floor`（POV 是否画反射地板，默认 true）；`animate` 每帧各自 spawn 一次 `povray`（180 秒/帧超时），共用同一相机。
+- **POV 调色板**：`animate {renderer:"povray"}` 的 GIF 用 256 色表（6×6×6 色立方 + 40 级灰阶，15-bit RGB 查表量化），避免 16 色预置表把柔阴影/渐变严重色带化；默认光栅 GIF 不变。
+- **安装引导随反馈带出（不新增工具，仍 31 个）**：会话首次调用任一工具时，若缺 FreeCAD 或可选 POV-Ray，返回值附 `installGuide`（`missing` / `userPrompt`「需要我帮你安装吗？」/ `note` / 逐组件 `steps` / `canAutoInstall` / `autoInstall`），同一会话只附加一次；`renderer:"povray"` 缺 `povray`、`freecadcmd` 不可用时失败体每次带 `installGuide`（不终止会话，提示模型询问是否帮忙安装）；`doctor` 增加可选 POV-Ray 检查（`warn` 不挡 `ready`）并在结果/文本中带引导，`env` 增加 `povray` / `povrayBinary` / `installGuide`，`setup` 增加 `component:"povray"`（apt/dnf/pacman/brew 有已验证包；winget/choco 指引官网下载 + `CAD_STUDIO_POVRAY`）；`startInstall` 泛化为按组件安装，`/setup` 路由支持 `component`。
+- **文档**：README 安装/自检/能力/已知限制/错误码表与回归基线 686 条。
+- **回归**：677 → 681 → **686** 断言（POV 四条 + 安装引导五条：缺失 POV-Ray 失败体带引导、doctor 可选检查/引导/文本、setup povray 检查、env 可选状态/引导、首次使用每会话只附加一次；POV animate 用例改比 frame-000 与 frame-001，因为 0° 与 360° 是同姿态）；本机装有 `povray` 1:3.7.0.10-2+b2 时 POV 正例实跑，缺二进制时打印 NOTE 跳过。
+
 ## 0.50.1
 
 按 2026-12-21 的 #73 复测四条：

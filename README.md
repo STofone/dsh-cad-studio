@@ -105,8 +105,8 @@ npm 包：<https://www.npmjs.com/package/dsh-cad-studio>（`dsh plugin` / DSH �
 |---|---|
 | 建模 | 声明式特征（box / cylinder / sphere / cone / torus / extrude / revolve / loft / sweep / fuse / cut / common / fillet / chamfer / shell / pattern / translate / rotate / mirror），草图 + 约束驱动，拔模挤出；也可以 `cad_studio_run` 直接跑任意 FreeCAD Python（`script` 传工作区脚本路径：cwd 为脚本目录、可导入同级 `.py` 模块与 `sys`/`os`；内联代码仍只允许 Part/Import/Mesh 等建模模块） |
 | 模型文档 | `cad_studio_doc` 两种模型：`script`（自由脚本）与 `features`（特征图）。改一条特征整表重算、失败整表回滚；支持改名、复制、`from:"…/x.step"` 把已有 STEP 变成可编辑文档 |
-| 装配 | `cad_studio_assembly` 按 STEP 文件引用零件，同名原地重建保住关节/mate/外观；`joint` / `mate` / `drive` / `explode` 做运动与爆炸图；`deps` 管来源文件（漂移检测、relink、rebuild、prune） |
-| 出图 | `sheet`（图框 + 标题栏 + 三视图 + 尺寸 + 标准比例，A4/A3/A2，可出 DXF；装配出 BOM 明细表 + 球标，单件出孔位中心线与 `4×Ø6 通孔` 标注）、`preview`（把出图渲成 PNG，agent 自己先看一眼；`source/model/assembly` 直接出图，`width` 是整张图的像素宽）、`section`（截面，孔取负）、`unfold`（板材展开图 DXF/SVG）、`export`（STEP/STL/BREP/IGES）、`mesh`（打印网格：去重/补洞/减面）、`render`（3D 着色 PNG：`camera{azimuth,elevation,distance,target,fov}`、`size`，默认自动取景；装配按实例着色；可选 `renderer:"povray"` 走 POV-Ray 光线追踪，配 `lighting`/`quality`/`floor`）、`animate`（驱动关节出逐帧 PNG 与循环 GIF：`joint`/`from`/`to`/`steps`/`fps`/`frames`/`gif`；同样支持 `renderer:"povray"`，帧色表 256 色） |
+| 装配 | `cad_studio_assembly` 按 STEP 文件引用零件，同名原地重建保住关节/mate/外观；`joint` 支持 `parent` 父子层级（子关节的轴/原点定义在静息装配坐标系，随父链一起变换；不传 `parent` 仍是普通独立关节）；`mate` / `drive` / `explode` 做运动与爆炸图；`deps` 管来源文件（漂移检测、relink、rebuild、prune） |
+| 出图 | `sheet`（图框 + 标题栏 + 三视图 + 尺寸 + 标准比例，A4/A3/A2，可出 DXF；装配出 BOM 明细表 + 球标，单件出孔位中心线与 `4×Ø6 通孔` 标注）、`preview`（把出图渲成 PNG，agent 自己先看一眼；`source/model/assembly` 直接出图，`width` 是整张图的像素宽）、`section`（截面，孔取负）、`unfold`（板材展开图 DXF/SVG）、`export`（STEP/STL/BREP/IGES）、`mesh`（打印网格：去重/补洞/减面）、`render`（3D 着色 PNG：`camera{azimuth,elevation,distance,target,fov}`、`size`，默认自动取景；装配按实例着色；可选 `renderer:"povray"` 走 POV-Ray 光线追踪，配 `lighting`/`quality`/`floor`）、`animate`（驱动关节出逐帧 PNG 与循环 GIF：`joint`/`from`/`to`/`keys`（`[{t,value,easing?}]`，`t` 在 0..1 严格递增，`keys` 与 `from`/`to` 互斥）/`easing`（`linear`/`ease-in`/`ease-out`/`ease-in-out`/`smoothstep`）/`loop`（`once`/`repeat`/`pingpong`）/`steps`/`fps`/`frames`/`gif`；省略时仍是 `once` + `linear` 的旧行为；同样支持 `renderer:"povray"`，帧色表 256 色） |
 | 检查 | `check`（有效实体 / 外壳闭合 / 边界边与非流形边 / 体积 / 问题清单）、`measure`（体积/面积/包围盒/质心/按密度算质量）、`env` / `doctor` / `setup`（运行时自检与一键装 FreeCAD；`setup component:"povray"` 装/查可选 POV-Ray；缺组件时结果带 `installGuide`） |
 | 场景 | `+` 菜单里每一行右侧有 `×` | 点一次变「删?」，再点一次删掉这一行与它的缓存（`scenes/scene-N.json`/`.dcs`）；模型文档不动，重新打开或重建即可回来。重复行也会在列表首次加载时自动折叠 |
 | 协作 | `changes` 改动账本 + 写前守卫（人改过之后会话的写会被拒一次，带 `ifRev` 或 `force` 才覆盖）、跨重启的文档撤销、`scene`（场景列表/删除/改名/prune）、`legacy`（只读列出旧 dsh-cad 文档） |
@@ -368,7 +368,7 @@ ok 模型目录: 跟随会话工作区（<cwd>/cad-models）
 
 - **依赖外部 `freecadcmd`**（约 213 MB），不是纯 wasm/wasm 版内核；没有它只能看不能算。
 - **草图约束覆盖 8 类**（coincident / concentric / horizontal / vertical / parallel / perpendicular / tangent / equal / symmetric / distance / radius / angle），不是完整的 Sketcher：没有自动分支选取，解不出来就报错回滚。
-- **关节五类**（revolute / linear / cylindrical / planar / ball），mate 三类（同心 / 贴合 / 距离），没有完整约束求解器——不能拿它做机构动力学。
+- **关节五类**（revolute / linear / cylindrical / planar / ball），mate 三类（同心 / 贴合 / 距离），没有完整约束求解器——不能拿它做机构动力学。关节可用 `parent` 挂在另一关节下组成链（层级模式下每个实例只能有一个关节，轴的朝向按父链旋转、origin 固定在静息坐标）；`animate` 的 `keys`/`easing`/`loop` 可让多个关节按同一时间线同步，但没有齿轮耦合、IK 或闭环约束求解。
 - **不做曲面造型**：Surface 工作台、PartDesign 的高级特征（放样壳、变半径圆角）没有封装；需要时用 `cad_studio_run` 直接写 FreeCAD Python。
 - **出图自己拼 SVG**：FreeCAD 0.20/1.x 的 headless TechDraw 没有「导出整页 PDF/SVG」，所以 `sheet` / `drawing` 是我们按 HLR 片段 + 图框自己排的；标注能力比正式制图模块简单。
 - **装配是文件级引用**，没有文件监视器：改了零件要重跑装配才看得到（或开 `follow:true` 让它盯文件）。
@@ -404,6 +404,7 @@ ok 模型目录: 跟随会话工作区（<cwd>/cad-models）
 - **先选来源**：8 个几何工具（export / sheet / measure / check / unfold / mesh / preview / section）共用 `source`（模型文件路径）/ `code`（FreeCAD Python，绑 `scene` 或 `export_shapes`）/ `model`（保存的模型文档名/标题或 `asm-*`）/ `assembly`（装配 id 或标题）四选一；同时给两个 → `bad-input`。装配不必先手动 hydrate，工具会在 `assembly_not_found` 前自动加载。
 - **模型文档用 `doc`**：`action:list/create/update/patch/show/delete/...`；改单个常量优先 `patch` 而不是整段 `update`；`update` 合并 `params`（`null` 删除一个键）；`features` 是特征图，`script` 是自由脚本。
 - **装配流程**：`assembly`（`parts:[{name,path}]`, `instances:[{name,part,at|rot|pivot}]`, `joints`, `mate`）→ `joint`/`mate` 声明 → `drive` 驱动 → `explode`；`deps` 管来源文件；`assembly` 传已有 id/标题是原地重建，`assembly:"new"` 才新建副本。
+- **关节层级与动画**：`joint` 的 `parent` 指向已存在的父关节，父关节驱动会带着子关节的轴与原点一起变换（`joint action:"list"` 和 `drive` 结果都回传 `parent`）；环、未知父关节、层级模式下同实例多关节会 `bad-input`；`animate` 用 `keys` 关键帧（可逐点 `easing`）、顶层 `easing`、`loop`（`once`/`repeat`/`pingpong`）编排动作，`from`/`to` 与 `keys` 不能同时给，顶层 `keys` 只接受单一目标关节。
 - **出图**：`sheet` 出 SVG（`size: A4|A3|A2`、`projection: first|third`、`views`、`frame`、`dims`、`bom`、`holes`、`scale`、`materials`），需要看结果用 `preview` 渲 PNG；装配图球标会避开视图几何、BOM 表与彼此；`source` 不存在先看 `file_missing` 的 `candidates`，别拼路径重试。
 - **写文件默认不覆盖**：`export` / `sheet` / `mesh` / `unfold` 的 `target` 已存在时返回 `conflict`（带 `candidates`），确认要覆盖传 `overwrite:true`；`sheet` 的 `dxf`、`export` 的 `alsoStl` 副产物同样适用。
 - **场景清理**：`cad_studio_scene {action:"prune", keep:N}` 只保留最新 N 条（`keep` 省略 = 只清无几何的空行）。
@@ -451,7 +452,7 @@ ok 模型目录: 跟随会话工作区（<cwd>/cad-models）
 ## 开发
 
 ```bash
-# 686 条回归：无浏览器，stub cordis ctx 直接调工具（约 3 分钟）
+# 708 条回归：无浏览器，stub cordis ctx 直接调工具（约 3 分钟）
 # TMPDIR 必须是「新的空目录」：harness 把 dataDir 隔离到 $TMPDIR/data，
 # 复用同一个目录会把上一轮的场景/装配带进来，计数类断言就会假失败。
 rm -rf /tmp/cad-h && mkdir -p /tmp/cad-h && TMPDIR=/tmp/cad-h node test/harness.mjs
