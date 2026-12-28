@@ -1,6 +1,6 @@
 {
   "name": "dsh-cad-studio",
-  "version": "0.52.0",
+  "version": "0.52.1",
   "type": "module",
   "description": "CAD Studio — FreeCAD 桥（给 AI 的 31 个工具）+ Web 右栏 3D 面板：建模/装配/关节运动/出图/多页签查看",
   "exports": {
@@ -52,7 +52,7 @@
   },
   "license": "MIT",
   "engines": {
-    "dsh": ">=0.2.2-rc.1 <0.3.0",
+    "dsh": ">=0.2.2-rc.1 <0.4.0",
     "node": ">=20"
   }
 }

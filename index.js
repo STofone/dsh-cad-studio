@@ -8323,6 +8323,10 @@ __out = {"ok": True, "exported": ${targetJson}, "volume": round(scene.Volume, 3)
   const mountRoutes = () => ctx.webServer.register({
     kind: 'prefix',
     path: ROUTE_PREFIX,
+    // 0.3.0 defaults route auth to 'required'. The panel fetches state and
+    // images with ordinary browser requests (no bearer token), so keep the
+    // historical credential-free behavior explicit.
+    auth: 'anonymous',
     handler: async (req, res) => {
       if (!isTrusted(req, resolved.trustedHosts)) {
         res.writeHead(403, { 'content-type': 'text/plain' })

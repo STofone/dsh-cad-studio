@@ -2,7 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/dsh-cad-studio)](https://www.npmjs.com/package/dsh-cad-studio)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![dsh](https://img.shields.io/badge/dsh-%3E%3D0.2.2--rc.3-4b5563)](https://github.com/deepseek-ai/dsh)
+[![dsh](https://img.shields.io/badge/dsh-%3E%3D0.2.2--rc.1%20%3C0.4.0-4b5563)](https://github.com/deepseek-ai/dsh)
 
 **在 DSH 的右侧栏里做真几何的 CAD** —— 会话里写参数、改特征，面板里旋转、点选、调颜色，出 STEP/STL/DXF/SVG/图纸/展开图。
 
@@ -64,6 +64,8 @@ dsh plugin --profile web add /path/to/dsh-cad-studio
 ```
 
 npm 包：<https://www.npmjs.com/package/dsh-cad-studio>（`dsh plugin` / DSH 插件市场按包名解析，发布到 npm 即可被装到）。
+
+DSH 0.3.0 兼容（0.52.1）：`/cad-studio/*` 面板路由显式声明 `auth: "anonymous"`（0.3.0 起默认要求鉴权；此前公开的路由需要显式列出），`engines.dsh` 为 `>=0.2.2-rc.1 <0.4.0`。已在 DSH 0.3.0-rc.4（Node 24.22.3）的测试环境验证面板加载、`/cad-studio/state` 与工具调用；同时使用 `dsh-better-sidebar` 时请升到 0.36.0。
 
 配置项（cordis 配置）：
 
